@@ -2056,9 +2056,20 @@ async function auditMobileAccount(page, profile) {
   await admin.locator(`[data-take="${ownOrder}"]`).click();
   await admin.locator(`[data-start="${ownOrder}"]`).click();
   await admin.locator(`[data-complete="${ownOrder}"]`).click();
+  const clockBoundary = await admin.evaluate(() => {
+    const opened = new Date("2026-12-02T15:02:59"), submit = new Date("2026-12-02T15:03:01");
+    return completionTime("2026-12-02T15:02", opened, submit) === "2026-12-02T15:02:59"
+      && completionTime("2026-12-02T15:01", opened, submit) === "2026-12-02T15:01"
+      && completionTime("2026-12-02T15:03", opened, submit) === undefined;
+  });
+  if (!clockBoundary) throw new Error("完工表单跨分钟丢失实际秒数");
   await admin.locator("#doneNote").fill("现场布灯和跟播完成");
   await admin.locator("#doneReason").fill("直播提前结束");
-  await admin.locator("#doneSubmit").click();
+  const [completionResponse] = await Promise.all([
+    admin.waitForResponse(res => new URL(res.url()).pathname === "/api/complete" && res.request().method() === "POST"),
+    admin.locator("#doneSubmit").click(),
+  ]);
+  if (!completionResponse.ok()) throw new Error("管理员完工失败：" + await completionResponse.text());
   await admin.waitForFunction(id => state.orders.some(o => o.id === id && o.status === "completion_review"), ownOrder);
   const reviewId = await admin.evaluate(id => state.orders.find(o => o.id === id).time_review.id, ownOrder);
   await lead.evaluate(id => apiPost("time-review-resolve", {review_id:id, decision:"approve", note:"已确认收工"}), reviewId);
