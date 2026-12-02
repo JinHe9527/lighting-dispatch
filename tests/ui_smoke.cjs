@@ -87,12 +87,36 @@ async function auditMobileLayout(page, label) {
     }
     const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
     if (overflow > 2) result.push(`页面横向溢出 ${Math.round(overflow)}px`);
+    for (const row of document.querySelectorAll(".dispatch-order-row")) {
+      if (!visible(row)) continue;
+      for (const item of row.querySelectorAll(".prog,.dispatch-order-status .tag")) {
+        const range = document.createRange();
+        range.selectNodeContents(item);
+        const lines = Array.from(range.getClientRects()).filter(r => r.width && r.height);
+        if (lines.some(r => Math.abs(r.top - lines[0].top) > 6)) result.push("工单状态或用时被挤成多行");
+      }
+      const room = row.querySelector(".dispatch-room")?.getBoundingClientRect();
+      if (!room) continue;
+      for (const other of row.querySelectorAll(".dispatch-order-owner,.dispatch-order-status")) {
+        const box = other.getBoundingClientRect();
+        if (Math.min(room.right, box.right) - Math.max(room.left, box.left) > 1 &&
+            Math.min(room.bottom, box.bottom) - Math.max(room.top, box.top) > 1) {
+          result.push("直播间与工单状态或负责人重叠");
+        }
+      }
+    }
     const selectors = "button,a[href],input:not([type=file]):not([type=hidden]):not([type=checkbox]):not([type=radio]),select,textarea,summary,[role=button]";
     document.querySelectorAll(selectors).forEach(element => {
       if (!visible(element) || element.closest(".side") || element.classList.contains("skip-link")) return;
       const rect = element.getBoundingClientRect();
       if (element.matches("input:not([type=color]),select,textarea") && parseFloat(getComputedStyle(element).fontSize) < 16) {
-        result.push(`输入控件 ${element.id || element.name} 可能触发 iOS 自动缩放`);
+        if (!element.disabled) {
+          const previous = document.activeElement;
+          element.focus({preventScroll:true});
+          if (parseFloat(getComputedStyle(element).fontSize) < 16) result.push(`输入控件 ${element.id || element.name} 聚焦时字号不足`);
+          element.blur();
+          previous?.focus({preventScroll:true});
+        }
       }
       if (rect.height < 44 || rect.width < 44) {
         const name = element.getAttribute("aria-label") || element.textContent.trim().slice(0, 18) || element.id || element.className;
@@ -965,6 +989,33 @@ async function auditMobileAccount(page, profile) {
       !tomorrowJump.taskLabel || !tomorrowJump.shortTask || !tomorrowJump.shortLabelVisible || !tomorrowJump.shortLabelIsNumber || !tomorrowJump.shortLabelNotClipped || !tomorrowJump.exactTaskWidth || tomorrowJump.legacyTaskDecorations) {
     throw new Error(`明日排班快捷切换失败：${JSON.stringify(tomorrowJump)}`);
   }
+  const rangeSwitch = admin.locator('[data-schedview="week"]:visible');
+  const toolbarBox = await rangeSwitch.boundingBox();
+  for (const [mode, ready] of [["week", ".week-grid"], ["month", ".month-grid"], ["day", ".mobile-timeline"]]) {
+    await admin.locator(`[data-schedview="${mode}"]:visible`).click();
+    await admin.locator(`${ready}:visible`).first().waitFor();
+    const edge = async selector => (await admin.locator(selector + ":visible").first().boundingBox()).x;
+    const todayLeft = await edge(".calendar-today");
+    const nextLeft = await edge('[data-schedule-nav="1"]');
+    if (Math.abs(todayLeft - await edge(".schedule-head [data-schedule-edit]")) > 1 ||
+        Math.abs(nextLeft - await edge(".schedule-head [data-plan-day]")) > 1) {
+      throw new Error("日期导航与排班操作的列未对齐");
+    }
+    const box = await rangeSwitch.boundingBox();
+    if (Math.abs(box.x - toolbarBox.x) > 1 || Math.abs(box.y - toolbarBox.y) > 1 ||
+        await admin.locator("#scheduleDateJump").inputValue() !== tomorrowJump.target) {
+      throw new Error(`切换${mode}视图后工具栏或选中日期发生变化`);
+    }
+    if (mode === "month") {
+      const adjacent = admin.locator('.calendar-date[aria-pressed="false"]').first();
+      await adjacent.scrollIntoViewIfNeeded();
+      const scrollTop = () => admin.locator("#mainContent").evaluate(el => el.scrollTop + window.scrollY);
+      const top = await scrollTop();
+      await adjacent.click();
+      if (Math.abs(await scrollTop() - top) > 1) throw new Error("选择月历日期后页面意外滚动");
+      await admin.locator(`[data-select-calendar-day="${tomorrowJump.target}"]`).click();
+    }
+  }
   const taskPointer = admin.locator('[data-mobile-day-section]:not([hidden]) .mobile-timeline-job').first();
   const taskPointerBox = await taskPointer.boundingBox();
   await admin.mouse.move(taskPointerBox.x + taskPointerBox.width / 2, taskPointerBox.y + taskPointerBox.height / 2);
@@ -1299,12 +1350,18 @@ async function auditMobileAccount(page, profile) {
       }),
       roomChips: document.querySelectorAll(".dispatch-panel .dispatch-room").length,
       distinctRoomColors: timelineTaskColor({room:"2号"}) !== timelineTaskColor({room:"8号"}),
-      compactDetailButtons: rows.every(row => { const button=row.querySelector('.order-extra'),style=button&&getComputedStyle(button),arrow=button?.querySelector('.order-extra-arrow'),label=button?.querySelector('.order-extra-label'),marks=button?.querySelector('.order-extra-marks');return Boolean(button&&Math.round(button.getBoundingClientRect().width)===44&&Math.round(button.getBoundingClientRect().height)===44&&style.backgroundColor==='rgba(0, 0, 0, 0)'&&parseFloat(style.borderRadius)<=10&&arrow&&getComputedStyle(arrow).display!=='none'&&label&&getComputedStyle(label).display==='none'&&(!marks||getComputedStyle(marks).display==='none')) }),
+      fullRowDetails: rows.every(row => {
+        const button = row.querySelector(".order-extra"), bounds = row.getBoundingClientRect();
+        const hit = button.getBoundingClientRect();
+        return Math.abs(bounds.width-hit.width)<=2 && Math.abs(bounds.height-hit.height)<=2 &&
+          button.getAttribute("aria-label") && button.querySelector(".order-extra-arrow").getBoundingClientRect().width>0;
+      }),
+
     };
   });
   if (dispatchLayout.topbarHeight < 44 || !dispatchLayout.tabsBelowHeader || !dispatchLayout.panelHeadHidden ||
-      dispatchLayout.directPickers || dispatchLayout.legacyAssignSelects || dispatchLayout.rowHeights.some(height => height < 60 || height > 140) ||
-      !dispatchLayout.taskVisible || dispatchLayout.roomChips < 1 || !dispatchLayout.distinctRoomColors || !dispatchLayout.compactDetailButtons) {
+      dispatchLayout.directPickers || dispatchLayout.legacyAssignSelects || dispatchLayout.rowHeights.some(height => height < 44 || height > 140) ||
+      !dispatchLayout.taskVisible || dispatchLayout.roomChips < 1 || !dispatchLayout.distinctRoomColors || !dispatchLayout.fullRowDetails) {
     throw new Error(`手机调度页仍然存在重复指派区或空间浪费：${JSON.stringify(dispatchLayout)}`);
   }
   const directAssignment = await admin.evaluate(() => {
@@ -1696,6 +1753,28 @@ async function auditMobileAccount(page, profile) {
   });
   await login(staff, "staff");
   process.stdout.write("Staff logged in\n");
+  const timelineCases = await staff.evaluate(() => {
+    const original = state.orders;
+    const today = todayStr();
+    const job = (id, date, arrive, status) => ({
+      id, date, arrive, status, minutes: 30, team: "测试团队", task_type: "联排",
+      room: "8号", assignee_id: me.open_id, started_at: today + " 14:00:00",
+    });
+    try {
+      state.orders = [job(1,today,"00:30","assigned"),job(2,today,"16:00","assigned"),
+        job(3,today,"14:00","in_progress"),job(4,today,"10:00","completed"),
+        job(5,addDaysStr(-1),"22:00","completion_review"),job(6,addDaysStr(1),"11:00","assigned"),
+        job(7,today,"08:00","cancelled"),{...job(8,today,"12:00","assigned"),assignee_id:"other"}];
+      const root = document.createElement("div");
+      root.innerHTML = staffWork();
+      const ids = [...root.querySelectorAll('[aria-label="今日任务"] [data-work-id]')].map(el => el.dataset.workId);
+      return ids.join(",")==="4,3,2,1" && root.querySelector(".is-next")?.dataset.workId==="2" &&
+        root.querySelector('[data-work-id="1"] .work-time small').textContent==="次日" &&
+        root.querySelectorAll('[data-complete="3"],[data-start="2"],[data-start="6"]').length===3 &&
+        root.querySelectorAll('[data-work-id="5"]').length===1;
+    } finally { state.orders = original; }
+  });
+  if (!timelineCases) throw new Error("个人时间线的跨日排序、归属或执行入口不正确");
   await traverseRole(staff, "staff");
   const staffNavText = await staff.locator(".side .nav").innerText();
   if (!staffNavText.includes("我的工作") || !staffNavText.includes("给自己下单") || staffNavText.includes("本组人员") || staffNavText.includes("配置") || staffNavText.includes("审计")) {
