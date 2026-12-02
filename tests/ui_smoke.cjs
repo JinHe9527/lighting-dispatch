@@ -81,12 +81,19 @@ async function auditMobileLayout(page, label) {
       return style.display !== "none" && style.visibility !== "hidden" && rect.width > 0 && rect.height > 0;
     };
     const result = [];
+    const title = document.querySelector(".topbar h1"), alerts = document.getElementById("alertBtn");
+    if (!title || !visible(title) || title.getBoundingClientRect().right > alerts.getBoundingClientRect().left + 1) {
+      result.push("页面标题被裁切或与操作重叠");
+    }
     const overflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
     if (overflow > 2) result.push(`页面横向溢出 ${Math.round(overflow)}px`);
     const selectors = "button,a[href],input:not([type=file]):not([type=hidden]):not([type=checkbox]):not([type=radio]),select,textarea,summary,[role=button]";
     document.querySelectorAll(selectors).forEach(element => {
       if (!visible(element) || element.closest(".side") || element.classList.contains("skip-link")) return;
       const rect = element.getBoundingClientRect();
+      if (element.matches("input:not([type=color]),select,textarea") && parseFloat(getComputedStyle(element).fontSize) < 16) {
+        result.push(`输入控件 ${element.id || element.name} 可能触发 iOS 自动缩放`);
+      }
       if (rect.height < 44 || rect.width < 44) {
         const name = element.getAttribute("aria-label") || element.textContent.trim().slice(0, 18) || element.id || element.className;
         result.push(`触控目标「${name}」为 ${Math.round(rect.width)}×${Math.round(rect.height)}`);
@@ -498,8 +505,8 @@ async function auditMobileAccount(page, profile) {
   await admin.locator(".metric-row").waitFor();
   await traverseRole(admin, "admin");
   await admin.locator('[data-page="crew"]').first().click();
-  await admin.getByText("工作人员与班次", { exact: true }).waitFor();
-  if (await admin.getByRole("heading", { name: "账号与使用身份", exact: true }).count()) throw new Error("工作人员页面仍混入账号设置内容");
+  await admin.getByText("成员排班", { exact: true }).waitFor();
+  if (await admin.getByRole("heading", { name: "账号权限", exact: true }).count()) throw new Error("工作人员页面仍混入账号设置内容");
   const rosterScopeEditors = await admin.evaluate(() => ({
     identity: document.querySelectorAll('.crew-tbl [data-identity]').length,
     group: document.querySelectorAll('.crew-tbl [data-field="grp"]').length,
@@ -526,7 +533,7 @@ async function auditMobileAccount(page, profile) {
   }
   await admin.locator('[data-crew-section="responsibilities"]').focus();
   await admin.keyboard.press("ArrowRight");
-  await admin.getByRole("heading", { name: "账号与使用身份", exact: true }).waitFor();
+  await admin.getByRole("heading", { name: "账号权限", exact: true }).waitFor();
   const accountLayout = await admin.evaluate(() => {
     const rows=[...document.querySelectorAll('.access-list .access-row')];
     return {
@@ -735,12 +742,12 @@ async function auditMobileAccount(page, profile) {
   await admin.waitForFunction(() => document.querySelector('[data-range="7d"]')?.classList.contains("active"));
   if (new URL(admin.url()).searchParams.get("range") !== "7d") throw new Error("刷新后统计范围深链丢失");
   await admin.locator('.side [data-page="crew"]').click();
-  await admin.getByText("工作人员与班次", { exact: true }).waitFor();
+  await admin.getByText("成员排班", { exact: true }).waitFor();
   await admin.locator('.side [data-page="stats"]').click();
   await admin.getByText("每日接单趋势", { exact: true }).waitFor();
   await admin.evaluate(() => history.back());
   await admin.waitForFunction(() => new URL(location.href).searchParams.get("page") === "crew");
-  await admin.getByText("工作人员与班次", { exact: true }).waitFor();
+  await admin.getByText("成员排班", { exact: true }).waitFor();
   await admin.waitForFunction(() => document.activeElement === document.getElementById("mainContent"));
   await admin.evaluate(() => history.forward());
   await admin.waitForFunction(() => new URL(location.href).searchParams.get("page") === "stats");
@@ -900,7 +907,7 @@ async function auditMobileAccount(page, profile) {
       legacyMatrix: mobile.querySelectorAll(".day-matrix,.day-status-board,.agenda-summary,.agenda-person,.mobile-roster-row").length,
       topbarHeight: document.querySelector(".topbar")?.getBoundingClientRect().height || 0,
       headerActions: headerActions.length,
-      actionsSameRow: Boolean(groupTabs && headerActions.length === 3 && Math.abs(Math.min(...headerActions.map(rect => rect.top)) - groupTabs.top) <= 2 && groupTabs.right <= Math.min(...headerActions.map(rect => rect.left)) + 1),
+      tabsBelowHeader: Boolean(groupTabs && groupTabs.top >= document.querySelector(".topbar").getBoundingClientRect().bottom - 1),
       groupTabsFullyVisible: Boolean(groupTabs && document.querySelector(".ws-dash .gtabs").scrollWidth <= document.querySelector(".ws-dash .gtabs").clientWidth + 1),
       nowLayers: mobile.querySelectorAll(".mobile-day-section:not([hidden]) .mobile-timeline-now-layer").length,
       nowLayersByDate: sections.map(section => ({ date: section.dataset.mobileDaySection, count: section.querySelectorAll(".mobile-timeline-now-layer").length })),
@@ -917,7 +924,7 @@ async function auditMobileAccount(page, profile) {
       dayWorktable.dates.join("|") !== dayWorktable.expectedDates.join("|") ||
       dayWorktable.activeDate !== dayWorktable.expectedDates[0] || dayWorktable.jobs < 1 ||
       dayWorktable.axisTicks < 4 || dayWorktable.duplicateHeaders || dayWorktable.legacyMatrix ||
-      dayWorktable.topbarHeight > 2 || dayWorktable.headerActions !== 3 || !dayWorktable.actionsSameRow || !dayWorktable.groupTabsFullyVisible ||
+      dayWorktable.topbarHeight < 44 || dayWorktable.headerActions !== 3 || !dayWorktable.tabsBelowHeader || !dayWorktable.groupTabsFullyVisible ||
       dayWorktable.nowLayers !== 1 || !/^当前 \d{2}:\d{2}$/.test(dayWorktable.nowLabel || "") || dayWorktable.rowNowLines !== 0 || !dayWorktable.continuousNowLine ||
       dayWorktable.nowLayersByDate.some((item,index) => item.count !== (index===0?1:0)) ||
       !dayWorktable.noHorizontalOverflow) {
@@ -1288,20 +1295,23 @@ async function auditMobileAccount(page, profile) {
     const rows = [...document.querySelectorAll(".dispatch-panel .dispatch-order-row")];
     return {
       topbarHeight: document.querySelector(".topbar")?.getBoundingClientRect().height || 0,
-      actionsSameRow: Boolean(tabs && actions.length === 3 && Math.abs(Math.min(...actions.map(rect => rect.top)) - tabs.top) <= 2),
+      tabsBelowHeader: Boolean(tabs && actions.length === 3 && tabs.top >= Math.max(...actions.map(rect => rect.bottom)) - 1),
       panelHeadHidden: Boolean(panelHead && getComputedStyle(panelHead).display === "none"),
       directPickers: document.querySelectorAll(".dispatch-panel .order-assignment").length,
       legacyAssignSelects: document.querySelectorAll(".dispatch-panel [data-assignee]").length,
       rowHeights: rows.map(row => Math.round(row.getBoundingClientRect().height)),
-      oneLine: rows.every(row => { const boxes=[...row.children].map(child=>child.getBoundingClientRect());const centers=boxes.map(box=>box.top+box.height/2);return Math.max(...centers)-Math.min(...centers)<=2 }),
+      taskVisible: rows.every(row => {
+        const task = row.querySelector(".dispatch-task"), rect = task?.getBoundingClientRect();
+        return rect?.width > 0 && rect.height > 0;
+      }),
       roomChips: document.querySelectorAll(".dispatch-panel .dispatch-room").length,
       distinctRoomColors: timelineTaskColor({room:"2号"}) !== timelineTaskColor({room:"8号"}),
       compactDetailButtons: rows.every(row => { const button=row.querySelector('.order-extra'),style=button&&getComputedStyle(button),arrow=button?.querySelector('.order-extra-arrow'),label=button?.querySelector('.order-extra-label'),marks=button?.querySelector('.order-extra-marks');return Boolean(button&&Math.round(button.getBoundingClientRect().width)===44&&Math.round(button.getBoundingClientRect().height)===44&&style.backgroundColor==='rgba(0, 0, 0, 0)'&&parseFloat(style.borderRadius)<=10&&arrow&&getComputedStyle(arrow).display!=='none'&&label&&getComputedStyle(label).display==='none'&&(!marks||getComputedStyle(marks).display==='none')) }),
     };
   });
-  if (dispatchLayout.topbarHeight > 2 || !dispatchLayout.actionsSameRow || !dispatchLayout.panelHeadHidden ||
-      dispatchLayout.directPickers || dispatchLayout.legacyAssignSelects || dispatchLayout.rowHeights.some(height => height > 62) ||
-      !dispatchLayout.oneLine || dispatchLayout.roomChips < 1 || !dispatchLayout.distinctRoomColors || !dispatchLayout.compactDetailButtons) {
+  if (dispatchLayout.topbarHeight < 44 || !dispatchLayout.tabsBelowHeader || !dispatchLayout.panelHeadHidden ||
+      dispatchLayout.directPickers || dispatchLayout.legacyAssignSelects || dispatchLayout.rowHeights.some(height => height < 60 || height > 140) ||
+      !dispatchLayout.taskVisible || dispatchLayout.roomChips < 1 || !dispatchLayout.distinctRoomColors || !dispatchLayout.compactDetailButtons) {
     throw new Error(`手机调度页仍然存在重复指派区或空间浪费：${JSON.stringify(dispatchLayout)}`);
   }
   const directAssignment = await admin.evaluate(() => {
@@ -1373,7 +1383,7 @@ async function auditMobileAccount(page, profile) {
     throw new Error(`工单渐进渲染没有只用于超大列表：${JSON.stringify(denseOrderRendering)}`);
   }
   await admin.locator('.mobile-nav [data-page="crew"]').click();
-  await admin.getByText("工作人员与班次", { exact: true }).waitFor();
+  await admin.getByText("成员排班", { exact: true }).waitFor();
   await admin.evaluate(() => {
     const extras = Array.from({ length: 14 }, (_, index) => ({
       open_id: `dense:staff:${index}`,
@@ -1753,7 +1763,7 @@ async function auditMobileAccount(page, profile) {
     invalid: document.getElementById("doneNote")?.getAttribute("aria-invalid"),
     issue: document.getElementById("doneNote")?.closest("label")?.querySelector(".field-issue")?.textContent,
   }));
-  if (doneNoteValidation.activeId !== "doneNote" || doneNoteValidation.invalid !== "true" || !doneNoteValidation.issue?.includes("完成说明")) {
+  if (doneNoteValidation.activeId !== "doneNote" || doneNoteValidation.invalid !== "true" || !doneNoteValidation.issue?.includes("完工说明")) {
     throw new Error(`移动端结束弹窗说明校验异常：${JSON.stringify(doneNoteValidation)}`);
   }
   await staff.locator('[data-close]').last().click();
@@ -1853,7 +1863,7 @@ async function auditMobileAccount(page, profile) {
     throw new Error(`移动端转包说明校验异常：${JSON.stringify(transferValidation)}`);
   }
   await staff.locator('[data-close]').last().click();
-  await staff.getByText("我的自助工单", { exact: true }).waitFor();
+  await staff.getByText("我的自助单", { exact: true }).waitFor();
   await staff.screenshot({ path: "/tmp/dispatch-staff-mobile-request.png", fullPage: true });
   await admin.evaluate(() => load());
   await admin.setViewportSize({ width: 390, height: 844 });
