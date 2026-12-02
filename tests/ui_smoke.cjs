@@ -10,6 +10,26 @@ async function login(page, profile) {
   await page.locator(".app-shell").waitFor();
 }
 
+const settingsGroups = [
+  ["直播团队", "分组管理", "班次时间"],
+  ["规则库", "任务分类与工时"],
+  ["飞书同步", "页面可见性", "数据维护"],
+];
+
+async function openSetting(page, title) {
+  const category = settingsGroups.find(group => group.includes(title))[0];
+  const picker = page.locator("#settingsSectionSelect");
+  if (await picker.isVisible()) {
+    if (await picker.inputValue() !== category) await picker.selectOption(category);
+  } else {
+    const tab = page.locator(`[data-settings-group="${category}"]:visible`);
+    if (await tab.getAttribute("aria-pressed") !== "true") await tab.click();
+  }
+  const disclosure = page.locator(`[data-cfgsec="${title}"]`);
+  if (await disclosure.getAttribute("aria-expanded") !== "true") await disclosure.click();
+  await page.locator("#"+await disclosure.getAttribute("aria-controls")).waitFor();
+}
+
 async function auditAccessibility(page, label) {
   const issues = await page.evaluate(() => {
     const visible = element => {
@@ -603,15 +623,15 @@ async function auditMobileAccount(page, profile) {
   await admin.locator("#absenceClear").click();
   await admin.getByText("离岗安排已结束", { exact: true }).waitFor();
   await admin.locator('[data-page="settings"]').first().click();
-  await admin.locator('[data-cfgsec="规则库"]').first().click();
+  await openSetting(admin, "规则库");
   await admin.getByText("团队可预约天数", { exact: true }).waitFor();
   const orderRules = admin.locator(".settings-wrap").getByText("谁可以下单？", { exact: true });
   await orderRules.click();
   await admin.getByText("团队账号可为绑定的直播团队向各组下单。", { exact: false }).waitFor();
   if (await admin.getByText("自动放行(推荐)", { exact: true }).count()) throw new Error("登录准入仍允许自动放行");
-  await admin.locator('[data-cfgsec="数据维护"]').first().click();
+  await openSetting(admin, "数据维护");
   await admin.getByText("审计日志永久保留", { exact: true }).waitFor();
-  await admin.locator('[data-cfgsec="直播团队"]').first().click();
+  await openSetting(admin, "直播团队");
   await admin.locator("#addTeam").click();
   const teamValidation = await admin.evaluate(() => ({
     activeId: document.activeElement?.id,
@@ -739,7 +759,7 @@ async function auditMobileAccount(page, profile) {
   await admin.screenshot({ path: "/tmp/dispatch-admin-smoke.png", fullPage: true });
   await admin.setViewportSize({ width: 2048, height: 1152 });
   await admin.locator('[data-page="settings"]').first().click();
-  await admin.locator('[data-cfgsec="直播团队"]').first().click();
+  await openSetting(admin, "直播团队");
   const ownerSelect = admin.locator('[data-entity="teams"][data-field="lighting_owner_id"]').first();
   if (await ownerSelect.count() !== 1) throw new Error("直播团队配置缺少本职灯光师选择器");
   await ownerSelect.selectOption("test:staff");
@@ -1170,14 +1190,15 @@ async function auditMobileAccount(page, profile) {
   if (!await admin.locator("#settingsSectionSelect").isVisible() || await admin.locator(".settings-navigation .adaptive-filter-tabs").isVisible()) {
     throw new Error("手机配置分类没有改为完整可见的单一选择器");
   }
-  const settingsSections = await admin.locator("#settingsSectionSelect option").evaluateAll(options => options.map(option => option.value));
-  for (const section of settingsSections) {
-    await admin.locator("#settingsSectionSelect").selectOption(section);
+  const categories = await admin.locator("#settingsSectionSelect option").allTextContents();
+  if (categories.join("|") !== "团队与排班|下单与派工|系统管理") throw new Error("配置分类不完整");
+  for (const section of settingsGroups.flat()) {
+    await openSetting(admin, section);
     await admin.getByRole("heading", { level: 2, name: section, exact: true }).waitFor();
     await auditAccessibility(admin, `admin/mobile/settings/${section}`);
     await auditMobileLayout(admin, `admin/mobile/settings/${section}`);
   }
-  await admin.locator("#settingsSectionSelect").selectOption("分组管理");
+  await openSetting(admin, "分组管理");
   const groupManagementLayout = await admin.evaluate(() => {
     const row = document.querySelector(".grp-mrow");
     const controls = [...row.querySelectorAll(".grp-nm,.grp-color,.grp-sort")];
@@ -1210,7 +1231,7 @@ async function auditMobileAccount(page, profile) {
   await admin.locator(`[data-delete="groups"][data-id="${temporaryGroupId}"]`).click();
   await admin.locator(".cfm-ok").click();
   await admin.waitForFunction(id => !state.groups.some(group => Number(group.id) === id), Number(temporaryGroupId));
-  await admin.locator("#settingsSectionSelect").selectOption("规则库");
+  await openSetting(admin, "规则库");
   await admin.getByRole("heading", { level: 2, name: "规则库" }).waitFor();
   const ruleLibraryText = await admin.locator(".settings-wrap").innerText();
   if (!ruleLibraryText.includes("每单可填 10–720 分钟") ||
