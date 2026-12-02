@@ -687,40 +687,18 @@ async function auditMobileAccount(page, profile) {
   await admin.locator("#alertBtn").click();
   const alertDialog = admin.locator('[role="dialog"]');
   await alertDialog.waitFor();
-  const alertSound = await admin.evaluate(() => {
-    const previous = _ac;
-    const oscillators = [];
-    const peaks = [];
-    _ac = {
-      currentTime: 10,
-      destination: {},
-      state: "suspended",
-      resume() { this.state = "running"; this.resumed = (this.resumed || 0) + 1; return Promise.resolve(); },
-      createOscillator() {
-        const oscillator = { frequency: { value: 0 }, type: "", connect() {}, start(at) { this.started = at; }, stop(at) { this.stopped = at; oscillators.push(this); } };
-        return oscillator;
-      },
-      createGain() {
-        return { connect() {}, gain: { setValueAtTime(value) { peaks.push(value); }, exponentialRampToValueAtTime(value) { peaks.push(value); } } };
-      },
-    };
-    return playAlertSound().then(() => {
-      const resumed = _ac.resumed || 0;
-      _ac = previous;
-      const starts = oscillators.map(item => item.started);
-      const stops = oscillators.map(item => item.stopped);
-      return {
-        notes: oscillators.length,
-        duration: Math.max(...stops) - Math.min(...starts),
-        peak: Math.max(...peaks),
-        resumed,
-        types: oscillators.map(item => item.type),
-      };
-    });
-  });
-  if (alertSound.notes !== 9 || alertSound.duration < 4.1 || alertSound.peak < 0.7 || alertSound.resumed !== 1 || alertSound.types.some(type => type !== "triangle")) {
-    throw new Error(`新单提示音不够响亮或时长不足：${JSON.stringify(alertSound)}`);
-  }
+  const soundSwitch = alertDialog.locator('[data-ak="sound"]');
+  await soundSwitch.uncheck();
+  await alertDialog.locator("[data-test]").click();
+  await admin.waitForFunction(() => !alertPlayer.paused && alertPlayer.currentTime > 0.2);
+  if (await soundSwitch.isChecked()) throw new Error("试听意外改变了新单提醒开关");
+  const duration = await admin.evaluate(() => alertPlayer.duration);
+  if (duration < 4.1 || duration > 4.6) throw new Error(`新单提示音时长异常 ${duration}`);
+  await admin.evaluate(() => { alertPlayer.pause(); fireAlert("新单", "静音测试"); });
+  if (!await admin.evaluate(() => alertPlayer.paused)) throw new Error("关闭声音后新单仍在响铃");
+  await soundSwitch.check();
+  await admin.evaluate(() => fireAlert("新单", "播放测试"));
+  await admin.waitForFunction(() => !alertPlayer.paused && alertPlayer.currentTime > 0.2);
   await admin.keyboard.press("Escape");
   await alertDialog.waitFor({ state: "detached" });
   if (!await admin.locator("#alertBtn").evaluate(button => document.activeElement === button)) throw new Error("提醒设置关闭后焦点未恢复");
