@@ -1,4 +1,7 @@
+import base64
 import io
+from pathlib import Path
+import tempfile
 import unittest
 import wave
 
@@ -25,3 +28,16 @@ class BookingAudioTests(unittest.TestCase):
                     with wave.open(io.BytesIO(server.order_alert_wav(str(number), voice, True))) as combined:
                         self.assertEqual(combined.readframes(combined.getnframes()), server.radar_samples(24000, 1).tobytes() + raw)
         self.assertEqual(len(performances), 30)
+
+    def test_host_verified_release_includes_the_same_voice_bank(self):
+        from scripts.deploy.build_application import build_application
+        from scripts.deploy.release import verify_release
+
+        source = Path(__file__).resolve().parents[1]
+        revision = "a" * 40
+        with tempfile.TemporaryDirectory() as directory:
+            archive = Path(directory) / "app.tar.gz"
+            build_application(source, revision, archive)
+            content = verify_release(archive, revision)
+        marker = b'BUNDLED_BOOKING_AUDIO = b"' + base64.b64encode((source / "app/booking-voices.zip").read_bytes()) + b'"'
+        self.assertIn(marker, content["app/server.py"])

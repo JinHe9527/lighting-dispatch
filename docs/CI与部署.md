@@ -120,7 +120,7 @@ app/
 数据库、附件、systemd、Nginx 或 SSH 配置。原手动安装包保持不变。
 
 ```bash
-python3 scripts/deploy/release.py build . "$REVISION" "/tmp/lighting-dispatch-app-$REVISION.tar.gz"
+python3 -m scripts.deploy.build_application . "$REVISION" "/tmp/lighting-dispatch-app-$REVISION.tar.gz"
 python3 scripts/deploy/release.py verify "/tmp/lighting-dispatch-app-$REVISION.tar.gz" "$REVISION"
 ```
 
