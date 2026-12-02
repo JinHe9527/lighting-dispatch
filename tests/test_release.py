@@ -24,6 +24,8 @@ class ReleaseTests(unittest.TestCase):
             path = self.source / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("release fixture\n", encoding="utf-8")
+        (self.source / "app/booking-voices.zip").write_bytes(b"sound")
+        (self.source / "app/server.py").write_text('BUNDLED_BOOKING_AUDIO = b""\n', encoding="ascii")
         (self.source / ".env").write_text("DO_NOT_PACKAGE=secret", encoding="utf-8")
         (self.source / "app/dispatch.db").write_bytes(b"private data")
         self.archive = self.root / "release.tar.gz"
@@ -53,6 +55,7 @@ class ReleaseTests(unittest.TestCase):
                 "app/app-icon-192.png", "app/app-icon-512.png",
                 "app/vendor/lucide.min.js", "RELEASE", "SHA256SUMS",
             })
+            self.assertIn(b'BUNDLED_BOOKING_AUDIO = b"c291bmQ="', archive.extractfile("app/server.py").read())
             self.assertEqual(archive.extractfile("RELEASE").read(), (self.revision + "\n").encode())
 
     def test_modified_application_is_rejected(self):

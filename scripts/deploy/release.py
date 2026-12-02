@@ -1,3 +1,4 @@
+import base64
 import argparse
 import hashlib
 import io
@@ -46,13 +47,23 @@ def checksums(contents):
 def build_release(source, revision, archive):
     validate_revision(revision)
     contents = {}
-    for name in APP_FILES:
+    for name in (*APP_FILES, "app/booking-voices.zip"):
         path = source / name
         if path.is_symlink() or not path.resolve().is_relative_to(source.resolve()):
             raise ValueError(f"source must be a regular project file: {name}")
         if path.stat().st_size > MAX_FILE_BYTES:
             raise ValueError(f"source exceeds size limit: {name}")
         contents[name] = path.read_bytes()
+    # The server-side deployment protocol verifies a fixed set of application files.
+    # Make the Python entry point self-contained before calculating its release hash.
+    marker = b'BUNDLED_BOOKING_AUDIO = b""'
+    server = contents["app/server.py"]
+    if server.count(marker) != 1:
+        raise ValueError("missing booking audio marker in server.py")
+    encoded = base64.b64encode(contents.pop("app/booking-voices.zip"))
+    contents["app/server.py"] = server.replace(marker, b'BUNDLED_BOOKING_AUDIO = b"' + encoded + b'"')
+    if len(contents["app/server.py"]) > MAX_FILE_BYTES:
+        raise ValueError("bundled server exceeds size limit")
     contents["RELEASE"] = (revision + "\n").encode("ascii")
     contents["SHA256SUMS"] = checksums(contents)
     with archive.open("xb") as output, tarfile.open(fileobj=output, mode="w:gz") as package:

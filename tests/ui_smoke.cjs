@@ -725,19 +725,22 @@ async function auditMobileAccount(page, profile) {
     return !alertPlayer.paused && alertPlayer.currentTime > 0.2 && params.get("room") === "8" && params.get("mode") === "voice";
   });
   await admin.evaluate(() => alertPlayer.pause());
+  const previewRoom = alertDialog.locator("[data-preview-room]");
+  if (await previewRoom.locator("option").count() !== 15) throw new Error("缺少试听房间");
+  await previewRoom.selectOption("15");
   await mode.selectOption("combo");
   await alertDialog.locator("[data-voice]").selectOption("female");
   await alertDialog.locator("[data-test]").click();
   await admin.waitForFunction(() => {
     const params = new URL(alertPlayer.currentSrc).searchParams;
-    return !alertPlayer.paused && alertPlayer.currentTime > 0.2 && params.get("mode") === "combo" && params.get("voice") === "female";
+    return !alertPlayer.paused && alertPlayer.currentTime > 0.2 && params.get("mode") === "combo" && params.get("voice") === "female" && params.get("room") === "15";
   });
   if (await soundSwitch.isChecked()) throw new Error("试听意外改变了新单提醒开关");
   await admin.evaluate(() => { alertPlayer.pause(); fireAlert("新单", "静音测试", "8号直播间"); });
   if (!await admin.evaluate(() => alertPlayer.paused)) throw new Error("关闭声音后新单仍在响铃");
   await soundSwitch.check();
   await admin.evaluate(() => fireAlert("新单", "播放测试", "8号直播间"));
-  await admin.waitForFunction(() => !alertPlayer.paused && alertPlayer.currentTime > 0.2);
+  await admin.waitForFunction(() => !alertPlayer.paused && alertPlayer.currentTime > 0.2 && new URL(alertPlayer.currentSrc).searchParams.get("room") === "8");
   await admin.keyboard.press("Escape");
   await alertDialog.waitFor({ state: "detached" });
   if (!await admin.locator("#alertBtn").evaluate(button => document.activeElement === button)) throw new Error("提醒设置关闭后焦点未恢复");
