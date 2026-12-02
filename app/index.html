@@ -1534,7 +1534,7 @@ function mobileNavFor(items,key){
   const secondary=items.filter(item=>!item.parent&&!primaryIds.includes(item.id));
   return secondary.length?[...primary,{id:"more",label:"更多",icon:"menu",secondary}]:primary;
 }
-const APP_VERSION="v1202e";
+const APP_VERSION="v1202f";
 const WECHAT_CLIENT=new URL(location.href).searchParams.get("client")==="wechat"||/miniProgram/i.test(navigator.userAgent);
 const ruleV=(k,d)=>{const r=(typeof state!=="undefined"&&state&&state.rules)||{};return r[k]==null?d:r[k]};
 const isSongProgrammingTask=task=>{const text=String(task||"");return text.includes("编歌")||text.includes("编新歌")};
@@ -2077,7 +2077,7 @@ function updateTimers(){moveNowLine();document.querySelectorAll(".tmr[data-since
 const ALERT_KEYS={sound:"dispatch_alert_sound",vibrate:"dispatch_alert_vibrate",notify:"dispatch_alert_notify"};
 function alertPref(k){const v=localStorage.getItem(ALERT_KEYS[k]);return v===null?(k!=="notify"):(v==="1")}
 function setAlertPref(k,on){localStorage.setItem(ALERT_KEYS[k],on?"1":"0")}
-const alertPlayer=new Audio("/order-alert.wav");
+const alertPlayer=new Audio("/order-alert.wav?v=2&room=8");
 alertPlayer.preload="auto";
 let audioReady=false;
 let primingAudio=false;
@@ -2100,21 +2100,74 @@ async function unlockAudio(){
   }
 }
 
-async function playAlertSound(){
+function roomNumber(room){
+  const match=room.normalize("NFKC").match(/^(?:直播间\s*)?([0-9零一二三四五六七八九〇两十百千]{1,12})(?:\s*号)?(?:\s*直播间)?$/u);
+  return match?.[1]||"";
+}
+
+async function playRecordedAlert(number){
+  const src="/order-alert.wav?v=2&room="+encodeURIComponent(number);
+  if(alertPlayer.getAttribute("src")!==src)alertPlayer.src=src;
   primingAudio=false;
   try{
     alertPlayer.currentTime=0;
     await alertPlayer.play();
     audioReady=true;
+    if(!alertPlayer.paused&&!alertPlayer.ended){
+      await new Promise(resolve=>{
+        const finish=()=>{
+          for(const event of ["ended","error","pause"])alertPlayer.removeEventListener(event,finish);
+          resolve();
+        };
+        for(const event of ["ended","error","pause"])alertPlayer.addEventListener(event,finish);
+      });
+    }
   }catch(error){
     audioReady=false;
     showToast(error.name==="NotAllowedError"?"请在提醒设置中点“测试提示音”，启用本页声音":"铃声播放失败，请在提醒设置中重试");
   }
 }
-function fireAlert(title,body){if(alertPref("sound"))playAlertSound();if(alertPref("vibrate")&&navigator.vibrate){try{navigator.vibrate([240,100,240,280,240,100,240,280,240,100,240])}catch(e){}}if(alertPref("notify")&&"Notification"in window&&Notification.permission==="granted"){try{new Notification(title,{body,tag:"dispatch-order",renotify:true})}catch(e){}}}
-function detectNewOrders(silent){const cur=new Map((state.orders||[]).map(o=>[o.id,{status:o.status,assignee:o.assignee_id}]));const prevMap=lastOrders;lastOrders=cur;if(!silent||prevMap===null)return;for(const o of(state.orders||[])){const prev=prevMap.get(o.id);const mine=o.assignee_id===me.open_id;let ring=false;if(!prev){if(me.role==="staff")ring=(o.status==="pending"||mine);else if(me.role==="admin")ring=(o.status==="pending")}else if(me.role==="staff"&&mine&&prev.assignee!==me.open_id)ring=true;if(ring){fireAlert("新工单来了",`${o.team} · ${String(o.room||"")} · ${o.task_type}`);break}}}
+function speakRoomName(label){
+  const phrase=(label.endsWith("直播间")?label:label+"直播间")+"来预约啦！";
+  return new Promise(resolve=>{
+    const speech=new SpeechSynthesisUtterance([phrase,phrase,phrase].join(" "));
+    speech.lang="zh-CN";
+    const timer=setTimeout(()=>{
+      speech.onerror=null;
+      speech.onend=null;
+      window.speechSynthesis.cancel();
+      resolve(false);
+    },4000);
+    speech.onstart=()=>clearTimeout(timer);
+    speech.onend=()=>{clearTimeout(timer);resolve(true)};
+    speech.onerror=()=>{clearTimeout(timer);resolve(false)};
+    window.speechSynthesis.speak(speech);
+  });
+}
+
+const waitingAnnouncements=[];
+let announcing=false;
+async function playAlertSound(room="8",preview=true){
+  waitingAnnouncements.push({room,preview});
+  if(announcing)return;
+  announcing=true;
+  try{
+    while(waitingAnnouncements.length){
+      const next=waitingAnnouncements.shift();
+      if(!next.preview&&!alertPref("sound"))continue;
+      const label=String(next.room??"").trim();
+      const number=roomNumber(label);
+      if(label&&!number&&window.speechSynthesis&&window.SpeechSynthesisUtterance){
+        if(await speakRoomName(label))continue;
+      }
+      await playRecordedAlert(number);
+    }
+  }finally{announcing=false}
+}
+function fireAlert(title,body,room){if(alertPref("sound"))playAlertSound(room??"",false);if(alertPref("vibrate")&&navigator.vibrate){try{navigator.vibrate([240,100,240,280,240,100,240,280,240,100,240])}catch(e){}}if(alertPref("notify")&&"Notification"in window&&Notification.permission==="granted"){try{new Notification(title,{body,tag:"dispatch-order",renotify:true})}catch(e){}}}
+function detectNewOrders(silent){const cur=new Map((state.orders||[]).map(o=>[o.id,{status:o.status,assignee:o.assignee_id}]));const prevMap=lastOrders;lastOrders=cur;if(!silent||prevMap===null)return;for(const o of(state.orders||[])){const prev=prevMap.get(o.id);const mine=o.assignee_id===me.open_id;let ring=false;if(!prev){if(me.role==="staff")ring=(o.status==="pending"||mine);else if(me.role==="admin")ring=(o.status==="pending")}else if(me.role==="staff"&&mine&&prev.assignee!==me.open_id)ring=true;if(ring){fireAlert("新工单来了",`${o.team} · ${String(o.room||"")} · ${o.task_type}`,o.room)}}}
 function requestNotify(){if(!("Notification"in window))return showToast("此浏览器不支持通知");Notification.requestPermission().then(p=>{showToast(p==="granted"?"桌面通知已开启":"未授权通知");if(p==="granted")setAlertPref("notify",true)})}
-function openAlertSettings(){const row=(k,label,desc)=>`<label class="alert-row"><div><strong>${label}</strong><span>${desc}</span></div><span class="switch"><input type="checkbox" data-ak="${k}" ${alertPref(k)?"checked":""}><i></i></span></label>`;const nstate=("Notification"in window)?(Notification.permission==="granted"?"已允许":(Notification.permission==="denied"?"已被浏览器拒绝，请在浏览器设置里开启":"需点下方按钮授权")):"此浏览器不支持";const mask=document.createElement("div");mask.className="modal-mask";mask.innerHTML=`<div class="modal"><div class="modal-head"><strong>${icon("bell",true)} 提醒设置</strong><button class="icon-btn" data-close aria-label="关闭">${icon("x")}</button></div><div class="alert-set">${row("sound","新单提示音","连续响 3 轮，约 4 秒")}${row("vibrate","震动提醒","手机端来单时震动")}${row("notify","桌面/系统通知",`浏览器通知权限（${nstate}）`)}<div class="alert-actions"><button class="text-btn" data-test>${icon("volume-2",true)}测试提示音</button><button class="text-btn amber" data-perm>${icon("bell",true)}允许通知</button></div><p class="alert-hint">手机打开页面后先点一下，可在这里试听并调整媒体音量。锁屏或切到后台时，请留意飞书通知。</p></div></div>`;const close=()=>removeDialog(mask);mask.onclick=e=>{if(e.target===mask||e.target.closest("[data-close]"))close()};document.body.appendChild(mask);drawIcons();bindDialog(mask,close,"[data-close]");mask.querySelectorAll("[data-ak]").forEach(cb=>cb.onchange=()=>{setAlertPref(cb.dataset.ak,cb.checked);if(cb.checked&&cb.dataset.ak==="sound")unlockAudio();if(cb.checked&&cb.dataset.ak==="notify")requestNotify()});mask.querySelector("[data-test]").onclick=()=>playAlertSound();mask.querySelector("[data-perm]").onclick=()=>requestNotify()}
+function openAlertSettings(){const row=(k,label,desc)=>`<label class="alert-row"><div><strong>${label}</strong><span>${desc}</span></div><span class="switch"><input type="checkbox" data-ak="${k}" ${alertPref(k)?"checked":""}><i></i></span></label>`;const nstate=("Notification"in window)?(Notification.permission==="granted"?"已允许":(Notification.permission==="denied"?"已被浏览器拒绝，请在浏览器设置里开启":"需点下方按钮授权")):"此浏览器不支持";const mask=document.createElement("div");mask.className="modal-mask";mask.innerHTML=`<div class="modal"><div class="modal-head"><strong>${icon("bell",true)} 提醒设置</strong><button class="icon-btn" data-close aria-label="关闭">${icon("x")}</button></div><div class="alert-set">${row("sound","新单提示音","按来单的直播间播报三遍，例如“8号直播间来预约啦！”")}${row("vibrate","震动提醒","手机端来单时震动")}${row("notify","桌面/系统通知",`浏览器通知权限（${nstate}）`)}<div class="alert-actions"><button class="text-btn" data-test>${icon("volume-2",true)}测试提示音</button><button class="text-btn amber" data-perm>${icon("bell",true)}允许通知</button></div><p class="alert-hint">手机打开页面后先点一下，可在这里试听并调整媒体音量。锁屏或切到后台时，请留意飞书通知。</p></div></div>`;const close=()=>removeDialog(mask);mask.onclick=e=>{if(e.target===mask||e.target.closest("[data-close]"))close()};document.body.appendChild(mask);drawIcons();bindDialog(mask,close,"[data-close]");mask.querySelectorAll("[data-ak]").forEach(cb=>cb.onchange=()=>{setAlertPref(cb.dataset.ak,cb.checked);if(cb.checked&&cb.dataset.ak==="sound")unlockAudio();if(cb.checked&&cb.dataset.ak==="notify")requestNotify()});mask.querySelector("[data-test]").onclick=()=>playAlertSound();mask.querySelector("[data-perm]").onclick=()=>requestNotify()}
 // ── 班次 / 在岗 / 时间轴（轴：09:00 → 次日 03:00，共 18 小时）──
 const TL_START=9*60,TL_END=27*60,TL_SPAN=TL_END-TL_START;
 function tlNorm(m){return m<TL_START?m+1440:m}

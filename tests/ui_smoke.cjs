@@ -692,13 +692,14 @@ async function auditMobileAccount(page, profile) {
   await alertDialog.locator("[data-test]").click();
   await admin.waitForFunction(() => !alertPlayer.paused && alertPlayer.currentTime > 0.2);
   if (await soundSwitch.isChecked()) throw new Error("试听意外改变了新单提醒开关");
-  const duration = await admin.evaluate(() => alertPlayer.duration);
-  if (duration < 4.1 || duration > 4.6) throw new Error(`新单提示音时长异常 ${duration}`);
+  if (!await admin.evaluate(() => new URL(alertPlayer.currentSrc).searchParams.get("room") === "8")) {
+    throw new Error("试听没有播放 8 号直播间的预约播报");
+  }
   await admin.evaluate(() => { alertPlayer.pause(); fireAlert("新单", "静音测试"); });
   if (!await admin.evaluate(() => alertPlayer.paused)) throw new Error("关闭声音后新单仍在响铃");
   await soundSwitch.check();
-  await admin.evaluate(() => fireAlert("新单", "播放测试"));
-  await admin.waitForFunction(() => !alertPlayer.paused && alertPlayer.currentTime > 0.2);
+  await admin.evaluate(() => fireAlert("新单", "播放测试", "101号直播间"));
+  await admin.waitForFunction(() => !alertPlayer.paused && alertPlayer.currentTime > 0.2 && new URL(alertPlayer.currentSrc).searchParams.get("room") === "101");
   await admin.keyboard.press("Escape");
   await alertDialog.waitFor({ state: "detached" });
   if (!await admin.locator("#alertBtn").evaluate(button => document.activeElement === button)) throw new Error("提醒设置关闭后焦点未恢复");
