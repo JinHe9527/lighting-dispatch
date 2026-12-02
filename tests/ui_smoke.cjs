@@ -700,6 +700,14 @@ async function auditMobileAccount(page, profile) {
     const params = new URL(alertPlayer.currentSrc).searchParams;
     return !alertPlayer.paused && alertPlayer.currentTime > 0.2 && params.get("room") === "8" && params.get("mode") === "voice";
   });
+  await admin.evaluate(() => alertPlayer.pause());
+  await mode.selectOption("combo");
+  await alertDialog.locator("[data-voice]").selectOption("female");
+  await alertDialog.locator("[data-test]").click();
+  await admin.waitForFunction(() => {
+    const params = new URL(alertPlayer.currentSrc).searchParams;
+    return !alertPlayer.paused && alertPlayer.currentTime > 0.2 && params.get("mode") === "combo" && params.get("voice") === "female";
+  });
   if (await soundSwitch.isChecked()) throw new Error("试听意外改变了新单提醒开关");
   await admin.evaluate(() => { alertPlayer.pause(); fireAlert("新单", "静音测试", "8号直播间"); });
   if (!await admin.evaluate(() => alertPlayer.paused)) throw new Error("关闭声音后新单仍在响铃");
