@@ -16,6 +16,10 @@
   DISPATCH_BASE_URL                        HTTPS 对外地址(OAuth 回调用)
   DISPATCH_HOST / DISPATCH_PORT            默认 0.0.0.0 / 8848
 """
+from array import array
+from functools import lru_cache
+import math
+import wave
 import hashlib
 import hmac
 import io
@@ -36,6 +40,27 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
+
+@lru_cache(maxsize=1)
+def order_alert_wav():
+    """Build the three-round order chime once per process, including a silent lead-in."""
+    rate = 22050
+    pcm = array("h", [0]) * round(4.35 * rate)
+    notes = [(659.25, 0, .34, .62), (880, .30, .38, .68), (1174.66, .64, .58, .72)]
+    for repeat in range(3):
+        for frequency, offset, duration, level in notes:
+            start = round((.20 + repeat * 1.44 + offset) * rate)
+            for i in range(round(duration * rate)):
+                t = i / rate
+                envelope = min(1, t / .018) * math.exp(-9 * max(0, t - duration * .56) / (duration * .44))
+                triangle = 2 / math.pi * math.asin(math.sin(2 * math.pi * frequency * t))
+                pcm[start + i] += round(32767 * level * envelope * triangle)
+    output = io.BytesIO()
+    with wave.open(output, "wb") as audio:
+        audio.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+        audio.writeframes(pcm.tobytes())
+    return output.getvalue()
+
 
 ROOT = Path(__file__).resolve().parent
 if str(ROOT) not in sys.path:
@@ -90,7 +115,7 @@ COOKIE_SECURE = "; Secure" if BASE_URL.lower().startswith("https://") else ""
 HOST = os.environ.get("DISPATCH_HOST", "0.0.0.0")
 PORT = int(os.environ.get("DISPATCH_PORT", "8848"))
 TEST_MODE = os.environ.get("DISPATCH_TEST_MODE", "").strip().lower() in ("1", "true", "yes", "on")
-SERVER_VERSION = "v1202d"  # 与 index.html 的 APP_VERSION 同步改;前端会校验,不一致提示重启服务
+SERVER_VERSION = "v1202e"  # 与 index.html 的 APP_VERSION 同步改;前端会校验,不一致提示重启服务
 RELEASE_REVISION = (PROJECT / "RELEASE").read_text(encoding="ascii").strip() \
     if (PROJECT / "RELEASE").is_file() else "development"
 DATA_ROOT = Path(os.environ.get("DISPATCH_DATA_DIR", "").strip()) if os.environ.get("DISPATCH_DATA_DIR", "").strip() \
@@ -3177,7 +3202,10 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(403, {"ok": False, "msg": "无权查看该附件"})
         ext = fname.rsplit(".", 1)[-1].lower() if "." in fname else ""
         ctype = EXT_CONTENT_TYPE.get(ext, "application/octet-stream")
-        size = dest.stat().st_size
+        with dest.open("rb") as media:
+            return self._stream_media(media, dest.stat().st_size, ctype)
+
+    def _stream_media(self, media, size, ctype):
         rng = self.headers.get("Range")
         start, end = 0, size - 1
         partial = False
@@ -3206,15 +3234,14 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if self.command == "HEAD":
             return
-        with open(dest, "rb") as f:
-            f.seek(start)
-            remaining = length
-            while remaining > 0:
-                chunk = f.read(min(65536, remaining))
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-                remaining -= len(chunk)
+        media.seek(start)
+        remaining = length
+        while remaining > 0:
+            chunk = media.read(min(65536, remaining))
+            if not chunk:
+                break
+            self.wfile.write(chunk)
+            remaining -= len(chunk)
 
     # —— GET ——
     def do_GET(self):
@@ -3225,6 +3252,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(429, {"ok": False, "msg": "请求太频繁,稍后再试"})
             if path in ("/", "/index.html"):
                 return self._send(200, (ROOT / "index.html").read_bytes(), "text/html")
+            if path == "/order-alert.wav":
+                clip = order_alert_wav()
+                return self._stream_media(io.BytesIO(clip), len(clip), "audio/wav")
             if path == "/vendor/lucide.min.js":
                 return self._send(200, (ROOT / "vendor" / "lucide.min.js").read_bytes(), "text/javascript")
             if path == "/manifest.webmanifest":

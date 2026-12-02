@@ -1534,7 +1534,7 @@ function mobileNavFor(items,key){
   const secondary=items.filter(item=>!item.parent&&!primaryIds.includes(item.id));
   return secondary.length?[...primary,{id:"more",label:"更多",icon:"menu",secondary}]:primary;
 }
-const APP_VERSION="v1202d";
+const APP_VERSION="v1202e";
 const WECHAT_CLIENT=new URL(location.href).searchParams.get("client")==="wechat"||/miniProgram/i.test(navigator.userAgent);
 const ruleV=(k,d)=>{const r=(typeof state!=="undefined"&&state&&state.rules)||{};return r[k]==null?d:r[k]};
 const isSongProgrammingTask=task=>{const text=String(task||"");return text.includes("编歌")||text.includes("编新歌")};
@@ -2077,33 +2077,7 @@ function updateTimers(){moveNowLine();document.querySelectorAll(".tmr[data-since
 const ALERT_KEYS={sound:"dispatch_alert_sound",vibrate:"dispatch_alert_vibrate",notify:"dispatch_alert_notify"};
 function alertPref(k){const v=localStorage.getItem(ALERT_KEYS[k]);return v===null?(k!=="notify"):(v==="1")}
 function setAlertPref(k,on){localStorage.setItem(ALERT_KEYS[k],on?"1":"0")}
-function makeAlertClip(){
-  const rate=22050;
-  const samples=new Int16Array(Math.round(rate*4.35));
-  const notes=[[659.25,0,.34,.62],[880,.30,.38,.68],[1174.66,.64,.58,.72]];
-  for(let round=0;round<3;round++){
-    for(const [frequency,offset,duration,level] of notes){
-      const start=Math.round((.20+round*1.44+offset)*rate);
-      for(let i=0;i<Math.round(duration*rate);i++){
-        const t=i/rate;
-        const envelope=Math.min(1,t/.018)*Math.exp(-9*Math.max(0,t-duration*.56)/(duration*.44));
-        const triangle=2/Math.PI*Math.asin(Math.sin(2*Math.PI*frequency*t));
-        samples[start+i]+=Math.round(32767*level*envelope*triangle);
-      }
-    }
-  }
-  // Mono 16-bit PCM WAV. Keep the clip local so playback needs no network request.
-  const header=new ArrayBuffer(44);
-  const fields=new DataView(header);
-  const label=(offset,text)=>new Uint8Array(header,offset,text.length).set(new TextEncoder().encode(text));
-  label(0,"RIFF"); fields.setUint32(4,36+samples.byteLength,true); label(8,"WAVE");
-  label(12,"fmt "); fields.setUint32(16,16,true); fields.setUint16(20,1,true);
-  fields.setUint16(22,1,true); fields.setUint32(24,rate,true); fields.setUint32(28,rate*2,true);
-  fields.setUint16(32,2,true); fields.setUint16(34,16,true);
-  label(36,"data"); fields.setUint32(40,samples.byteLength,true);
-  return new Blob([header,samples],{type:"audio/wav"});
-}
-const alertPlayer=new Audio(URL.createObjectURL(makeAlertClip()));
+const alertPlayer=new Audio("/order-alert.wav");
 alertPlayer.preload="auto";
 let audioReady=false;
 let primingAudio=false;
