@@ -216,7 +216,7 @@ class DispatchService:
         candidate = worker or business.fair_assignee(conn, order)
         if candidate is None:
             return "该时段没有能覆盖完整工时的空余人员，请改约其他时段"
-        conn.execute("UPDATE orders SET booking_hold_id=? WHERE id=?", (candidate["open_id"], order["id"]))
+        conn.execute("UPDATE orders SET booking_hold_id=?,capacity_alert=0 WHERE id=?", (candidate["open_id"], order["id"]))
         return None
 
     def order(self, user, body):
@@ -424,6 +424,7 @@ class DispatchService:
             else:
                 business.add_event(conn, order_id, "创建工单", user, "", "pending", f"{team['name']} · {task_type}")
                 self._queue_open_order(conn, order)
+            business.reconcile_booking_holds(conn)
             conn.commit()
             return 200, None
         except (ValueError, TypeError):
@@ -465,6 +466,7 @@ class DispatchService:
                         f"{label}未通过：{order['team']} · {order['task_type']} · {reason}",
                         f"order:{order_id}:duration-rejected",
                     )
+                business.reconcile_booking_holds(conn)
                 conn.commit()
                 return 200, None
 
@@ -522,6 +524,7 @@ class DispatchService:
                     f"{label}已通过：{order['team']} · {order['task_type']} · {order['minutes']}分钟",
                     f"order:{order_id}:duration-approved",
                 )
+            business.reconcile_booking_holds(conn)
             conn.commit()
             return 200, None
         finally:
@@ -572,6 +575,7 @@ class DispatchService:
             event = "接单" if worker["open_id"] == user["open_id"] else "管理指派"
             business.add_event(conn, order_id, event, user, "pending", "assigned", business.display_name(worker))
             self._queue_assignment(conn, updated, worker, "你已接单" if event == "接单" else "新派工")
+            business.reconcile_booking_holds(conn)
             conn.commit()
             return 200, None
         finally:
@@ -593,6 +597,8 @@ class DispatchService:
                 return 409, "只有已指派且未开始的订单可以开始"
             if order["assignee_id"] != user["open_id"]:
                 return 403, "只有当前负责人可以开始任务"
+            if business.active_transfer(conn, order_id):
+                return 409, "转包待处理；如需本人开工，请先撤回转包申请"
             worker = conn.execute("SELECT * FROM users WHERE open_id=?", (user["open_id"],)).fetchone()
             if not worker:
                 return 404, "工作人员不存在"
@@ -649,6 +655,8 @@ class DispatchService:
                 return 409, "只有尚未开始的已指派订单可以补报开始"
             if order["assignee_id"] != user["open_id"]:
                 return 403, "只能补报自己负责的订单"
+            if business.active_transfer(conn, order_id):
+                return 409, "请先处理转包申请再补报开始"
             if business.active_time_review(conn, order_id):
                 return 409, "该订单已有待处理的时间核实"
             now = datetime.now()
@@ -717,6 +725,7 @@ class DispatchService:
                     f"申报 {business.format_dt(proposed)} · {reason}",
                 )
                 self._queue_time_review(conn, order, review_id, label)
+                business.reconcile_booking_holds(conn)
                 conn.commit()
                 return 200, "review"
             stamp = business.format_dt(proposed)
@@ -742,6 +751,7 @@ class DispatchService:
                     conn, "task_delete", "", {"guid": order["feishu_task_guid"], "order_id": order_id},
                     f"order:{order_id}:task-delete:completed",
                 )
+            business.reconcile_booking_holds(conn)
             conn.commit()
             return 200, None
         finally:
@@ -810,9 +820,11 @@ class DispatchService:
             proposed = corrected or business.parse_dt(review["proposed_at"])
 
             if review["kind"] == "retro_start":
+                if decision == "approve" and (order["assignee_id"] != review["worker_id"] or business.active_transfer(conn, order["id"])):
+                    return 409, "负责人已变化或有转包待处理，不能批准原补报"
                 if decision == "approve" and order["duration_review"] == "pending":
                     return 409, "工单待审核，请先完成审核"
-                if order["status"] != "assigned" or order["started_at"]:
+                if decision == "approve" and (order["status"] != "assigned" or order["started_at"]):
                     return 409, "工单开始状态已经变化"
                 if decision == "reopen":
                     return 400, "补报开始不支持重新打开"
@@ -860,7 +872,7 @@ class DispatchService:
                     )
                 else:
                     business.add_event(
-                        conn, order["id"], "驳回补报开始", user, "assigned", "assigned", resolution_note
+                        conn, order["id"], "驳回补报开始", user, order["status"], order["status"], resolution_note
                     )
 
             elif review["kind"] in ("early_end", "retro_end"):
@@ -1015,6 +1027,7 @@ class DispatchService:
                         f"时间核实{result_label}：#{order['id']} {order['team']} · {resolution_note}",
                         f"time-review:{review_id}:resolved:{recipient}",
                     )
+            business.reconcile_booking_holds(conn)
             conn.commit()
             return 200, None
         finally:
@@ -1124,6 +1137,7 @@ class DispatchService:
                     f"工单已{'改派' if target_id else '撤回'}：#{order_id} {order['team']} · {order['task_type']}",
                     f"order:{order_id}:reassign:old:{order['version']}",
                 )
+            business.reconcile_booking_holds(conn)
             conn.commit()
             return 200, None
         finally:
@@ -1191,6 +1205,7 @@ class DispatchService:
                     conn, "task_delete", "", {"guid": order["feishu_task_guid"], "order_id": order_id},
                     f"order:{order_id}:task-delete:{terminal_status}",
                 )
+            business.reconcile_booking_holds(conn)
             conn.commit()
             return 200, None
         finally:
@@ -1241,7 +1256,7 @@ class DispatchService:
             order_date = order["date"]
             arrive = order["arrive"]
             base_time = order["base_time"]
-            if user["role"] == "admin" and ("date" in body or "at" in body):
+            if (user["role"] == "admin" or (creator_can_edit and order["booked"])) and ("date" in body or "at" in body):
                 order_date = str(body.get("date") or order_date)
                 arrive = self._hm(body.get("at") or arrive)
                 base_time = arrive
@@ -1259,12 +1274,16 @@ class DispatchService:
             if order["booked"] and user["role"] == "team" and start <= datetime.now():
                 return 409, "预约开始时间已过，请改约其他时段"
             if order["booked"] and user["role"] == "team":
+                horizon = max(1, min(31, int(self.setting("book_horizon_days", "7") or 7)))
+                latest_day = datetime.fromisoformat(self.today()).date() + timedelta(days=horizon)
+                if datetime.fromisoformat(order_date).date() > latest_day:
+                    return 400, f"团队账号只能预约未来 {horizon} 天内的时段"
                 day_cap = max(0, min(1440, int(self.setting("book_team_day_min", "240") or 240)))
                 used = conn.execute(
                     """SELECT COALESCE(SUM(minutes),0) minutes FROM orders
                        WHERE team_id=? AND date=? AND booked=1 AND id!=?
                        AND status NOT IN ('cancelled','abnormal')""",
-                    (order["team_id"], order["date"], order_id),
+                    (order["team_id"], order_date, order_id),
                 ).fetchone()["minutes"]
                 if day_cap and used + minutes > day_cap and minutes <= 240:
                     return 409, f"该团队当天预约将超过 {day_cap} 分钟上限"
@@ -1322,6 +1341,7 @@ class DispatchService:
                         f"order:{order_id}:duration-review:v{order['version'] + 1}",
                         urgent=True,
                     )
+            business.reconcile_booking_holds(conn)
             conn.commit()
             return 200, None
         except (ValueError, TypeError):
@@ -1355,6 +1375,10 @@ class DispatchService:
                 return 409, "当前订单状态不能转包"
             if business.active_transfer(conn, order_id):
                 return 409, "该订单已经有待处理的转包申请"
+            if business.active_time_review(conn, order_id):
+                return 409, "请先处理时间核实再转包"
+            if order["status"] == "in_progress" and not reason_detail:
+                return 400, "进行中转包必须填写现场进度"
             count = business.transfer_count_30d(conn, user["open_id"])
             start, _ = business.order_bounds(order)
             require_available_now = order["status"] == "in_progress" or bool(
@@ -1505,6 +1529,10 @@ class DispatchService:
             order = conn.execute("SELECT * FROM orders WHERE id=?", (transfer["order_id"],)).fetchone()
             if not order or order["status"] not in ("assigned", "in_progress"):
                 return 409, "原订单状态已经变化"
+            if business.active_time_review(conn, order["id"]) or order["assignee_id"] != transfer["requester_id"]:
+                return 409, "请先处理时间核实或重新确认负责人"
+            if order["status"] == "in_progress" and self._worker_has_open_session(conn, user["open_id"], order["id"]):
+                return 409, "请先结束当前执行的其他工单"
             if transfer["target_id"] and transfer["target_id"] != user["open_id"]:
                 return 403, "该转包只邀请了指定人员"
             if user["open_id"] == transfer["requester_id"]:
@@ -1569,6 +1597,7 @@ class DispatchService:
                 conn, old_id, f"转包已由 {business.display_name(worker)} 接受：#{order['id']} {order['team']}",
                 f"transfer:{transfer_id}:accepted:requester",
             )
+            business.reconcile_booking_holds(conn)
             conn.commit()
             return 200, None
         finally:

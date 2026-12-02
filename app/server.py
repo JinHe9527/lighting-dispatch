@@ -90,7 +90,7 @@ COOKIE_SECURE = "; Secure" if BASE_URL.lower().startswith("https://") else ""
 HOST = os.environ.get("DISPATCH_HOST", "0.0.0.0")
 PORT = int(os.environ.get("DISPATCH_PORT", "8848"))
 TEST_MODE = os.environ.get("DISPATCH_TEST_MODE", "").strip().lower() in ("1", "true", "yes", "on")
-SERVER_VERSION = "v0806a"  # 与 index.html 的 APP_VERSION 同步改;前端会校验,不一致提示重启服务
+SERVER_VERSION = "v1202b"  # 与 index.html 的 APP_VERSION 同步改;前端会校验,不一致提示重启服务
 RELEASE_REVISION = (PROJECT / "RELEASE").read_text(encoding="ascii").strip() \
     if (PROJECT / "RELEASE").is_file() else "development"
 DATA_ROOT = Path(os.environ.get("DISPATCH_DATA_DIR", "").strip()) if os.environ.get("DISPATCH_DATA_DIR", "").strip() \
@@ -281,6 +281,7 @@ def init_db():
         "duration_review": "TEXT DEFAULT ''",
         "duration_assignee_id": "TEXT DEFAULT ''",
         "booking_hold_id": "TEXT DEFAULT ''",
+        "capacity_alert": "INTEGER DEFAULT 0",
         "named_request": "INTEGER DEFAULT 0",
         "admin_override": "INTEGER DEFAULT 0",
     })
@@ -289,7 +290,8 @@ def init_db():
                                     "alias": "TEXT DEFAULT ''",
                                     "approved": "INTEGER DEFAULT 0",
                                     "blocked": "INTEGER DEFAULT 0",
-                                    "read_only": "INTEGER DEFAULT 0"})
+                                    "read_only": "INTEGER DEFAULT 0",
+                                    "dispatch_enabled": "INTEGER DEFAULT 0"})
     ensure_columns(conn, "teams", {"lighting_owner_id": "TEXT DEFAULT ''"})
     # 准入门:老用户一次性放行;此后新的飞书登录默认「待审核」,管理员在人员页放行
     if conn.execute("SELECT v FROM settings WHERE k='approved_migrated'").fetchone() is None:
@@ -383,7 +385,7 @@ def init_db():
         """UPDATE teams SET lighting_owner_id=''
            WHERE lighting_owner_id!='' AND NOT EXISTS(
              SELECT 1 FROM users u WHERE u.open_id=teams.lighting_owner_id
-             AND u.role='staff' AND u.grp='灯光组' AND COALESCE(u.intern,0)=0
+             AND (u.role='staff' OR (u.role='admin' AND u.dispatch_enabled=1 AND u.read_only=0)) AND u.grp='灯光组' AND COALESCE(u.intern,0)=0
              AND COALESCE(u.approved,0)=1 AND COALESCE(u.blocked,0)=0
            )"""
     )
@@ -401,7 +403,7 @@ def init_db():
     conn.execute(
         """UPDATE users
            SET team_id=NULL,grp='',lead=0,intern=0,status='off',task=''
-           WHERE role='admin'"""
+           WHERE role='admin' AND (dispatch_enabled=0 OR read_only=1)"""
     )
     conn.execute(
         """UPDATE users
@@ -424,17 +426,15 @@ def init_db():
         )
     legacy_slots = conn.execute(
         """SELECT * FROM orders WHERE booked=1 AND status='pending'
-           AND COALESCE(booking_hold_id,'')='' AND scheduled_end>?
+           AND COALESCE(duration_assignee_id,'')!='' AND COALESCE(booking_hold_id,'')='' AND scheduled_end>?
            ORDER BY created_at,id""", (business.now_iso(),)
     ).fetchall()
     for order in legacy_slots:
-        if order["duration_assignee_id"]:
-            worker = next((w for w in business.eligible_workers(conn, order)
-                           if w["open_id"] == order["duration_assignee_id"]), None)
-        else:
-            worker = business.fair_assignee(conn, order)
+        worker = next((w for w in business.eligible_workers(conn, order)
+                       if w["open_id"] == order["duration_assignee_id"]), None)
         if worker:
             conn.execute("UPDATE orders SET booking_hold_id=? WHERE id=?", (worker["open_id"], order["id"]))
+    business.reconcile_booking_holds(conn)
     conn.commit()
     conn.close()
 
@@ -1562,6 +1562,7 @@ def run_scheduled_jobs():
                     f"transfer:{transfer['id']}:expired:{lead['open_id']}", urgent=True,
                 )
 
+        business.reconcile_booking_holds(conn)
         old_uploads = conn.execute(
             """SELECT id,path FROM uploads
                WHERE (status='pending' AND created_at<?)
@@ -1721,7 +1722,7 @@ def api_state(user):
     approved = bool(not user.get("blocked", 0) and (user.get("approved", 0) or user["role"] == "admin"))
     me = {k: user.get(k) for k in (
         "open_id", "name", "avatar", "role", "shift", "status", "task", "grp", "lead", "team_id",
-        "blocked", "read_only"
+        "blocked", "read_only", "dispatch_enabled"
     )}
     me["fs_name"] = me["name"]
     me["name"] = amap.get(user["open_id"], me["name"])
@@ -1795,7 +1796,8 @@ def api_state(user):
                           JOIN users u ON u.open_id=so.worker_id
                           LEFT JOIN shifts s ON s.id=so.shift_id
                           WHERE so.work_date>=? AND so.work_date<=?"""
-        override_args = [today(), override_to]
+        previous_date = (datetime.fromisoformat(today()).date() - timedelta(days=1)).isoformat()
+        override_args = [previous_date, override_to]
         if user["role"] == "staff":
             override_sql += " AND u.grp=?"
             override_args.append(user.get("grp") or "__none__")
@@ -1858,7 +1860,7 @@ def api_state(user):
             """SELECT open_id,name,COALESCE(alias,'') alias,avatar,role,grp,lead,intern,
                       absence_type,absence_start,absence_end,
                       shift,status,last_login,COALESCE(approved,0) approved,
-                      COALESCE(blocked,0) blocked,COALESCE(read_only,0) read_only,team_id,
+                      COALESCE(blocked,0) blocked,COALESCE(read_only,0) read_only,dispatch_enabled,team_id,
                       EXISTS(SELECT 1 FROM wechat_accounts wa WHERE wa.user_open_id=users.open_id) wechat_bound
                FROM users ORDER BY role DESC,grp,name""")]
         for u2 in out["users"]:
@@ -1959,6 +1961,37 @@ def api_schedule(user, params):
                  "assignments": assignments}
 
 
+def do_service_profile(user, body):
+    conn = db()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        current = conn.execute("SELECT * FROM users WHERE open_id=?", (user["open_id"],)).fetchone()
+        if not current or current["role"] != "admin" or current["blocked"] or current["read_only"]:
+            return 403, "仅可写管理员可以设置自己的接单班次"
+        group = str(body.get("grp") or "").strip()
+        shift = str(body.get("shift") or "").strip()
+        if group and (not conn.execute("SELECT 1 FROM groups WHERE name=?", (group,)).fetchone()
+                      or not conn.execute("SELECT 1 FROM shifts WHERE name=?", (shift,)).fetchone()):
+            return 400, "请选择有效的处理组和默认班次"
+        if (bool(group) == bool(current["dispatch_enabled"]) and group == current["grp"]
+                and (not group or shift == current["shift"])):
+            return 200, None
+        active = conn.execute("""SELECT id FROM orders WHERE assignee_id=?
+            AND status IN ('assigned','in_progress','completion_review') LIMIT 1""", (user["open_id"],)).fetchone()
+        if active:
+            return 409, f"请先完成或改派工单 #{active['id']}"
+        conn.execute("""UPDATE users SET dispatch_enabled=?,grp=?,shift=?,status=?,task='' WHERE open_id=?""",
+                     (int(bool(group)), group, shift if group else "", "free" if group else "off", user["open_id"]))
+        if group != "灯光组":
+            conn.execute("UPDATE teams SET lighting_owner_id='' WHERE lighting_owner_id=?", (user["open_id"],))
+        business.reconcile_booking_holds(conn)
+        insert_audit(conn, user, "本人接单设置", f"{group} {shift}" if group else "暂停接单")
+        conn.commit()
+        return 200, None
+    finally:
+        conn.close()
+
+
 def do_schedule_adjust(user, body):
     """保存某一天的班次调整；删除记录即恢复人员默认班次。"""
     if not business.is_manager(user):
@@ -2046,6 +2079,8 @@ def do_schedule_adjust(user, body):
         ).fetchall()
         bounds = business.shift_bounds(work_date, shift["start"], shift["end"]) if shift else (None, None)
         for order in orders:
+            if order["status"] == "pending" and not order["duration_assignee_id"]:
+                continue  # Ordinary holds are reallocated after all changes are applied.
             order_start, order_end = business.order_bounds(order)
             shift_start, shift_end = bounds
             if order_start and order_end and shift_start and shift_end and shift_start <= order_start and order_end <= shift_end:
@@ -2094,6 +2129,7 @@ def do_schedule_adjust(user, body):
             f"shift:{work_date}:{worker['open_id']}:{stamp}:{index}",
         )
     if prepared:
+        business.reconcile_booking_holds(conn)
         insert_audit(conn, user, "调整排班", f"{work_date}；" + "；".join(audit_items))
     conn.commit()
     conn.close()
@@ -2156,7 +2192,7 @@ def api_stats(user, params):
     elif user["role"] == "staff" and not user.get("lead"):
         where += " AND (assignee_id=? OR id IN (SELECT order_id FROM work_sessions WHERE worker_id=?))"
         args.extend((user["open_id"], user["open_id"]))
-    elif grp:
+    if grp:
         where += " AND grp=?"
         args.append(grp)
     rows = [dict(r) for r in conn.execute(
@@ -2166,11 +2202,14 @@ def api_stats(user, params):
     sessions = []
     if order_ids:
         marks = ",".join("?" for _ in order_ids)
+        personal = user["role"] == "staff" and not user.get("lead")
+        worker_clause = " AND s.worker_id=?" if personal else ""
+        session_args = [*order_ids, user["open_id"]] if personal else order_ids
         sessions = [dict(r) for r in conn.execute(
             f"""SELECT s.order_id,s.worker_id,s.started_at,s.ended_at,s.end_reason,
                        o.date,o.task_type,o.status
                 FROM work_sessions s JOIN orders o ON o.id=s.order_id
-                WHERE s.order_id IN ({marks}) ORDER BY s.id""", order_ids)]
+                WHERE s.order_id IN ({marks}){worker_clause} ORDER BY s.id""", session_args)]
     conn.close()
     summary = {"orders": len(rows), "pending": 0, "assigned": 0, "in_progress": 0,
                "completion_review": 0, "completed": 0, "cancelled": 0, "abnormal": 0, "minutes": 0,
@@ -2391,7 +2430,7 @@ def do_save(user, body):
         current_or_imminent = conn.execute(
             """SELECT COUNT(*) c FROM orders
                WHERE assignee_id=? AND status IN ('assigned','in_progress','completion_review')
-               AND (status IN ('in_progress','completion_review') OR scheduled_start<=?) AND scheduled_end>?""",
+               AND (status IN ('in_progress','completion_review') OR (scheduled_start<=? AND scheduled_end>?))""",
             (
                 oid,
                 business.format_dt(datetime.now() + timedelta(minutes=15)),
@@ -2402,7 +2441,8 @@ def do_save(user, body):
             conn.close()
             return 409, "该人员有正在执行或即将开始的工单，只能保持忙碌状态"
         invalidates_assignment = (
-            fields.get("role") in ("team", "admin")
+            (fields.get("role") in ("team", "admin") and fields["role"] != target_user["role"])
+            or fields.get("read_only") == 1
             or ("grp" in fields and fields["grp"] != (target_user["grp"] or ""))
             or ("shift" in fields and fields["shift"] != (target_user["shift"] or ""))
             or fields.get("intern") == 1
@@ -2439,7 +2479,7 @@ def do_save(user, body):
             fields["lead"] = 0
             fields["intern"] = 0
             fields["read_only"] = 0
-        elif fields.get("role") == "admin":
+        elif final_role == "admin" and (not target_user["dispatch_enabled"] or fields.get("read_only", target_user["read_only"])):
             fields["team_id"] = None
             fields["status"] = "off"
             fields["task"] = ""
@@ -2449,11 +2489,13 @@ def do_save(user, body):
         elif fields.get("role") == "staff":
             fields["team_id"] = None
             fields["read_only"] = 0
+        if final_role != "admin" or fields.get("read_only", target_user["read_only"]):
+            fields["dispatch_enabled"] = 0
         sets = ",".join(f"{k}=?" for k in fields)
         conn.execute(f"UPDATE users SET {sets} WHERE open_id=?", (*fields.values(), oid))
         updated_user = conn.execute("SELECT * FROM users WHERE open_id=?", (oid,)).fetchone()
         if not (
-            updated_user["role"] == "staff"
+            (updated_user["role"] == "staff" or updated_user["dispatch_enabled"])
             and (updated_user["grp"] or "") == "灯光组"
             and not updated_user["intern"]
             and updated_user["approved"]
@@ -2487,7 +2529,7 @@ def do_save(user, body):
                 fields["lighting_owner_id"] = str(fields["lighting_owner_id"] or "").strip()
                 if fields["lighting_owner_id"]:
                     owner = conn.execute(
-                        """SELECT 1 FROM users WHERE open_id=? AND role='staff' AND grp='灯光组'
+                        """SELECT 1 FROM users WHERE open_id=? AND (role='staff' OR (role='admin' AND dispatch_enabled=1 AND read_only=0)) AND grp='灯光组'
                            AND COALESCE(intern,0)=0 AND COALESCE(approved,0)=1
                            AND COALESCE(blocked,0)=0""",
                         (fields["lighting_owner_id"],),
@@ -2637,6 +2679,8 @@ def do_save(user, body):
             conn.execute("UPDATE sla SET grp=? WHERE grp=?", (newn, grp_old_name))
         if entity == "shifts" and shift_old_name and fields.get("name") and fields["name"] != shift_old_name:
             conn.execute("UPDATE users SET shift=? WHERE shift=?", (fields["name"], shift_old_name))
+    if entity in ("users", "shifts", "groups"):
+        business.reconcile_booking_holds(conn)
     insert_audit(conn, user, f"编辑{entity}", f"{target_desc} {json.dumps(fields, ensure_ascii=False)[:200]}")
     conn.commit()
     conn.close()
@@ -3475,6 +3519,7 @@ class Handler(BaseHTTPRequestHandler):
                 "/api/completion-dispute": SERVICE.dispute_completion,
                 "/api/time-review-resolve": SERVICE.resolve_time_review,
                 "/api/schedule-adjust": do_schedule_adjust,
+                "/api/service-profile": do_service_profile,
                 "/api/save": do_save,
                 "/api/remove": do_remove,
                 "/api/setting": do_set_setting,

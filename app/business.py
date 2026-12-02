@@ -367,8 +367,8 @@ def shift_bounds(order_date, start_text, end_text):
     start = base + timedelta(minutes=start_min)
     if start_min < 5 * 60:
         start += timedelta(days=1)
-    end = base + timedelta(minutes=end_min)
-    if end_min < 5 * 60 or end <= start:
+    end = start.replace(hour=end_min // 60, minute=end_min % 60)
+    if end <= start:
         end += timedelta(days=1)
     return start, end
 
@@ -511,6 +511,8 @@ def add_event(conn, order_id, event_type, user, from_status="", to_status="", de
 
 def assignment_block(conn, worker, order, ignore_order_id=None, require_available_now=False, *, starting=False, override=False):
     grp = order["grp"] or ""
+    if worker["role"] == "admin" and (not worker["dispatch_enabled"] or worker["read_only"]):
+        return "该管理员尚未启用接单"
     if worker["role"] == "team" or not (worker["grp"] or ""):
         return "对方不是可派工成员"
     if (worker["grp"] or "") != grp:
@@ -542,7 +544,13 @@ def assignment_block(conn, worker, order, ignore_order_id=None, require_availabl
     if not shift_start or not shift_end:
         return f"{display_name(worker)} 的班次时间无效"
     if start < shift_start or end > shift_end:
-        return f"订单 {start:%H:%M}–{end:%H:%M} 超出 {display_name(worker)} 的班次"
+        previous_date = (datetime.fromisoformat(order["date"]).date() - timedelta(days=1)).isoformat()
+        previous = effective_shift(conn, worker, previous_date)
+        bounds = (shift_bounds(previous_date, previous["start"], previous["end"])
+                  if previous and not previous["is_off"] and not absence_type_on(worker, previous_date)
+                  else (None, None))
+        if not bounds[0] or not (bounds[0] <= start and end <= bounds[1]):
+            return f"订单 {start:%H:%M}–{end:%H:%M} 超出 {display_name(worker)} 的班次"
 
     args = [worker["open_id"], worker["open_id"], format_dt(end), format_dt(start)]
     sql = (
@@ -593,6 +601,37 @@ def eligible_workers(conn, order, ignore_order_id=None):
         if not assignment_block(conn, worker, order, ignore_order_id, require_now):
             result.append(worker)
     return result
+
+
+def reconcile_booking_holds(conn):
+    """Reallocate future ordinary bookings inside the same transaction as a capacity change."""
+    orders = conn.execute("""SELECT * FROM orders WHERE booked=1 AND status='pending'
+        AND named_request=0 AND COALESCE(duration_assignee_id,'')='' AND scheduled_end>?
+        ORDER BY scheduled_start,id""", (now_iso(),)).fetchall()
+    for order in orders:
+        previous = order["booking_hold_id"] or ""
+        worker = conn.execute("SELECT * FROM users WHERE open_id=?", (previous,)).fetchone()
+        start, _ = order_bounds(order)
+        imminent = bool(start and start <= datetime.now() + timedelta(minutes=15))
+        if worker and not assignment_block(conn, worker, order, order["id"], imminent):
+            if not order["capacity_alert"]:
+                continue
+            replacement = worker
+        else:
+            replacement = fair_assignee(conn, order)
+        target = replacement["open_id"] if replacement else ""
+        if previous == target and order["capacity_alert"] == int(not target):
+            continue
+        conn.execute("UPDATE orders SET booking_hold_id=?,capacity_alert=?,version=version+1 WHERE id=?",
+                     (target, int(not target), order["id"]))
+        if not target or order["capacity_alert"]:
+            label = "已有空余人手，已重新保留时段" if target else "人手不足，请改约或联系调度"
+            recipients = {order["creator_id"]}
+            recipients.update(r[0] for r in conn.execute("""SELECT open_id FROM users
+                WHERE role='admin' AND read_only=0 AND blocked=0 AND approved=1"""))
+            for recipient in recipients:
+                queue_notification(conn, recipient, f"预约 #{order['id']} · {order['team']}：{label}",
+                                   f"capacity:{order['id']}:{order['version']+1}:{recipient}")
 
 
 def fair_assignee(conn, order):

@@ -55,7 +55,7 @@ class DispatchFlowTests(unittest.TestCase):
         conn.execute("UPDATE teams SET lighting_owner_id=''")
         conn.execute("UPDATE groups SET auto=0")
         conn.execute(
-            """UPDATE users SET status='free',task='',approved=1,blocked=0,read_only=0,
+            """UPDATE users SET status='free',task='',approved=1,blocked=0,read_only=0,dispatch_enabled=0,
                       absence_type='',absence_start='',absence_end='',team_id=NULL
                WHERE open_id LIKE 'test:%'"""
         )
@@ -799,6 +799,102 @@ class DispatchFlowTests(unittest.TestCase):
         self.assertEqual(code, 409)
         self.assertIn("上限", message)
 
+    def test_admin_service_profile_and_actual_work(self):
+        config = {"grp": "灯光组", "shift": "中班"}
+        self.assertEqual(server.do_service_profile(self.staff, config)[0], 403)
+        self.assertEqual(server.do_service_profile(self.admin, config)[0], 200)
+        admin = self.user(self.admin["open_id"])
+        self.assertTrue(server.api_state(admin)["me"]["dispatch_enabled"])
+        self.assertEqual(server.SERVICE.order(self.team, dict(self.order_body(), when="now"))[0], 200)
+        order = {"order_id": self.latest_order()["id"]}
+        self.assertEqual(server.SERVICE.assign(admin, order)[0], 200)
+        self.assertEqual(server.do_service_profile(admin, {"grp": ""})[0], 409)
+        self.assertEqual(server.SERVICE.start(admin, order)[0], 200)
+        server.init_db()
+        self.assertEqual(self.user(admin["open_id"])["status"], "busy")
+        self.assertEqual(server.SERVICE.complete(admin, dict(order, note="收工", reason="提前结束"))[0], 200)
+        decision = {"review_id": self.latest_review()["id"], "decision": "approve", "note": "已确认"}
+        self.assertEqual(server.SERVICE.resolve_time_review(admin, decision)[0], 403)
+        self.assertEqual(server.SERVICE.resolve_time_review(self.lead, decision)[0], 200)
+        self.assertEqual(self.latest_order()["status"], "completed")
+        self.assertEqual(server.do_service_profile(admin, {"grp": ""})[0], 200)
+        self.assertFalse(self.user(admin["open_id"])["dispatch_enabled"])
+
+    def test_ordinary_booking_replaces_absent_worker_and_flags_uncovered_slot(self):
+        body = self.order_body()
+        self.assertEqual(server.SERVICE.order(self.team, body)[0], 200)
+        def absent(worker):
+            return server.do_save(self.admin, {"entity": "users", "record": {
+                "open_id": worker, "absence_type": "leave", "absence_start": body["date"],
+                "absence_end": body["date"]}})[0]
+        owner = self.latest_order()["booking_hold_id"]
+        self.assertEqual(absent(owner), 200)
+        other = self.latest_order()["booking_hold_id"]
+        self.assertTrue(other and other != owner)
+        self.assertEqual(absent(other), 200)
+        order = self.latest_order()
+        self.assertEqual((order["booking_hold_id"], order["capacity_alert"]), ("", 1))
+        conn = server.db()
+        recipients = {r[0] for r in conn.execute("SELECT recipient_id FROM notification_outbox WHERE dedupe_key LIKE 'capacity:%'")}
+        conn.close()
+        self.assertTrue({self.admin["open_id"], self.team["open_id"]} <= recipients)
+        new_date = (datetime.fromisoformat(body["date"])+timedelta(days=1)).date().isoformat()
+        self.assertEqual(server.SERVICE.edit(self.team, {"order_id": order["id"], "date": new_date, "at": "15:30"})[0], 200)
+        self.assertEqual(self.latest_order()["capacity_alert"], 0)
+        self.assertTrue(self.latest_order()["booking_hold_id"])
+
+    def test_shift_end_follows_actual_start_day(self):
+        for start, end, hours in [("02:00", "01:00", 23), ("02:00", "08:00", 6),
+                                  ("22:00", "04:00", 6), ("05:00", "05:00", 24)]:
+            with self.subTest(start=start, end=end):
+                a, b = server.business.shift_bounds("2026-12-02", start, end)
+                self.assertEqual(b-a, timedelta(hours=hours))
+
+    def test_stats_scope_after_handoff_and_team_history(self):
+        self.assertEqual(server.SERVICE.order(self.team, self.order_body())[0], 200)
+        oid = self.latest_order()["id"]
+        yesterday = (datetime.fromisoformat(server.today()) - timedelta(days=1)).date().isoformat()
+        conn = server.db()
+        conn.execute("UPDATE orders SET date=?, status='completed',assignee_id=? WHERE id=?", (yesterday, self.lead["open_id"], oid))
+        for worker, start, end in [(self.staff, "12:00", "12:20"), (self.lead, "12:20", "13:00")]:
+            conn.execute("INSERT INTO work_sessions(order_id,worker_id,started_at,ended_at) VALUES(?,?,?,?)",
+                         (oid, worker["open_id"], f"{yesterday} {start}:00", f"{yesterday} {end}:00"))
+        conn.commit()
+        conn.close()
+        for group, count in [("", 1), ("设备组", 0), ("灯光组", 1)]:
+            self.assertEqual(server.api_stats(self.team, {"group": group})[1]["summary"]["orders"], count)
+        self.assertEqual(server.api_stats(self.staff, {})[1]["summary"]["usedSum"], 20)
+        self.assertEqual(server.api_stats(self.admin, {})[1]["summary"]["usedSum"], 60)
+        history = server.api_schedule(self.team, {"date": yesterday, "range": "day"})[1]
+        self.assertEqual([o["id"] for o in history["orders"]], [oid])
+
+    def test_transfer_and_retro_start_exclude_each_other(self):
+        self.assertEqual(server.SERVICE.order(self.team, dict(self.order_body(), when="now"))[0], 200)
+        oid = self.latest_order()["id"]
+        self.assertEqual(server.SERVICE.assign(self.staff, {"order_id": oid})[0], 200)
+        transfer = {"order_id": oid, "reason_code": "家庭急事"}
+        report = {"order_id": oid, "started_at": server.business.now_iso(), "reason": "忘记打卡"}
+        self.assertEqual(server.SERVICE.request_transfer(self.staff, transfer)[0], 200)
+        self.assertEqual(server.SERVICE.report_start(self.staff, report)[0], 409)
+        self.assertEqual(server.SERVICE.start(self.staff, {"order_id": oid})[0], 409)
+        conn = server.db()
+        tid = conn.execute("SELECT id FROM transfers WHERE order_id=?", (oid,)).fetchone()[0]
+        conn.close()
+        self.assertEqual(server.SERVICE.withdraw_transfer(self.staff, {"transfer_id": tid})[0], 200)
+        self.assertEqual(server.SERVICE.report_start(self.staff, report)[0], 200)
+        self.assertEqual(server.SERVICE.request_transfer(self.staff, transfer)[0], 409)
+
+    def test_running_transfer_and_overdue_worker_guards(self):
+        order = self.create_running_order()
+        code, error = server.SERVICE.request_transfer(self.staff, {"order_id": order["id"], "reason_code": "家庭急事"})
+        self.assertEqual(code, 400)
+        self.assertIn("进度", error)
+        conn = server.db()
+        conn.execute("UPDATE orders SET scheduled_end=? WHERE id=?", (server.business.format_dt(datetime.now()-timedelta(minutes=20)), order["id"]))
+        conn.commit()
+        conn.close()
+        self.assertEqual(server.do_save(self.admin, {"entity": "users", "record": {"open_id": self.staff["open_id"], "status": "free"}})[0], 409)
+
     def test_named_booking_is_reserved_until_admin_decision(self):
         body = dict(self.order_body(), minutes=60, assignee=self.staff["open_id"])
         self.assertIn(self.staff["open_id"], [w["open_id"] for w in server.SERVICE.booking_workers(self.team, body)[1]])
@@ -868,7 +964,7 @@ class DispatchFlowTests(unittest.TestCase):
         self.assertEqual(server.SERVICE.order(self.admin, body)[0], 200)
         oid = self.latest_order()["id"]
         self.assertEqual(server.SERVICE.request_transfer(self.lead, {
-            "order_id": oid, "reason_code": "临时生病", "target_id": self.staff["open_id"]
+            "order_id": oid, "reason_code": "临时生病", "reason_detail": "布灯完成，待跟播", "target_id": self.staff["open_id"]
         })[0], 200)
         self.assertIn(oid, [o["id"] for o in server.api_state(self.staff)["orders"]])
         self.assertIn(oid, [o["id"] for o in server.api_schedule(self.staff, {"range":"day","date":body["date"]})[1]["orders"]])
@@ -1307,6 +1403,7 @@ class DispatchFlowTests(unittest.TestCase):
                 {
                     "order_id": order["id"],
                     "reason_code": "临时生病",
+                    "reason_detail": "已完成布灯",
                     "target_id": self.staff["open_id"],
                 },
             )[0],
@@ -1395,7 +1492,7 @@ class DispatchFlowTests(unittest.TestCase):
         self.assertEqual(
             server.SERVICE.request_transfer(
                 self.staff,
-                {"order_id": order["id"], "reason_code": "临时生病", "target_id": self.lead["open_id"]},
+                {"order_id": order["id"], "reason_code": "临时生病", "reason_detail": "布灯完成，待跟播", "target_id": self.lead["open_id"]},
             )[0],
             200,
         )
@@ -1410,7 +1507,7 @@ class DispatchFlowTests(unittest.TestCase):
         self.assertEqual(updated["status"], "in_progress")
         code, message = server.SERVICE.request_transfer(
             self.lead,
-            {"order_id": order["id"], "reason_code": "排班临时冲突", "target_id": self.staff["open_id"]},
+            {"order_id": order["id"], "reason_code": "排班临时冲突", "reason_detail": "布灯完成，待跟播", "target_id": self.staff["open_id"]},
         )
         self.assertEqual(code, 409)
         self.assertIn("历史负责人", message)
@@ -1767,7 +1864,7 @@ class DispatchFlowTests(unittest.TestCase):
         conn.close()
         code, message = server.SERVICE.request_transfer(
             self.staff,
-            {"order_id": order["id"], "reason_code": "临时生病", "target_id": self.lead["open_id"]},
+            {"order_id": order["id"], "reason_code": "临时生病", "reason_detail": "布灯完成，待跟播", "target_id": self.lead["open_id"]},
         )
         self.assertEqual(code, 409)
         self.assertIn("下班", message)
@@ -1777,7 +1874,7 @@ class DispatchFlowTests(unittest.TestCase):
         self.assertEqual(
             server.SERVICE.request_transfer(
                 self.staff,
-                {"order_id": order["id"], "reason_code": "家庭急事", "target_id": self.lead["open_id"]},
+                {"order_id": order["id"], "reason_code": "家庭急事", "reason_detail": "布灯完成，待跟播", "target_id": self.lead["open_id"]},
             )[0],
             200,
         )

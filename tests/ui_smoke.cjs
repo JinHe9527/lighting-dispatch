@@ -30,6 +30,11 @@ async function openSetting(page, title) {
   await page.locator("#"+await disclosure.getAttribute("aria-controls")).waitFor();
 }
 
+async function openAdminRequest(page) {
+  await page.locator('.side [data-page="dispatch"]').click();
+  await page.locator('.workspace [data-page="request"]').click();
+}
+
 async function auditAccessibility(page, label) {
   const issues = await page.evaluate(() => {
     const visible = element => {
@@ -641,7 +646,7 @@ async function auditMobileAccount(page, profile) {
   if (teamValidation.activeId !== "newTeam" || teamValidation.invalid !== "true" || !teamValidation.issue?.includes("团队名")) {
     throw new Error(`团队配置错误反馈异常：${JSON.stringify(teamValidation)}`);
   }
-  await admin.locator('.side [data-page="request"]').click();
+  await openAdminRequest(admin);
   await admin.locator('[data-when="book"]').click();
   await admin.getByText("预计结束", { exact: true }).waitFor();
   await admin.locator('#reqMinutes').fill('180');
@@ -740,7 +745,7 @@ async function auditMobileAccount(page, profile) {
   await admin.evaluate(() => history.forward());
   await admin.waitForFunction(() => new URL(location.href).searchParams.get("page") === "stats");
   await admin.getByText("每日接单趋势", { exact: true }).waitFor();
-  await admin.locator('.side [data-page="request"]').click();
+  await openAdminRequest(admin);
   await admin.locator("#requestNote").fill("浏览器后退保护测试");
   let historyDialogDismissed = false;
   admin.once("dialog", async dialog => {
@@ -754,8 +759,8 @@ async function auditMobileAccount(page, profile) {
   if (await admin.locator("#requestNote").inputValue() !== "浏览器后退保护测试") throw new Error("取消浏览器后退后草稿丢失");
   admin.once("dialog", dialog => dialog.accept());
   await admin.evaluate(() => history.back());
-  await admin.waitForFunction(() => new URL(location.href).searchParams.get("page") === "stats");
-  await admin.getByText("每日接单趋势", { exact: true }).waitFor();
+  await admin.waitForFunction(() => new URL(location.href).searchParams.get("page") === "dispatch");
+  await admin.locator(".workspace [data-page=request]").waitFor();
   await admin.screenshot({ path: "/tmp/dispatch-admin-smoke.png", fullPage: true });
   await admin.setViewportSize({ width: 2048, height: 1152 });
   await admin.locator('[data-page="settings"]').first().click();
@@ -1890,6 +1895,13 @@ async function auditMobileAccount(page, profile) {
   await auditMobileLayout(team, "team/mobile/375");
   await auditAccessibility(team, "team/mobile");
   await team.locator('[data-when="book"]').click();
+  const validDefaults = await team.evaluate(() =>
+    ["2026-12-02T19:10", "2026-12-02T23:50", "2026-12-03T04:10", "2026-12-03T04:55"].every(input => {
+      const now = new Date(input).getTime();
+      const slot = nextBookingSlot(now), actual = bookingTime(slot.date, slot.at);
+      return actual >= now + 30*60000 && actual < now + 45*60000;
+    }));
+  if (!validDefaults) throw new Error("晚间或跨排班日预约默认时间无效");
   await auditAccessibility(team, "team/mobile/book");
   await auditMobileLayout(team, "team/mobile/book");
   await team.screenshot({ path: "/tmp/dispatch-team-mobile-smoke.png", fullPage: true });
@@ -1975,10 +1987,17 @@ async function auditMobileAccount(page, profile) {
   await login(manager, "team");
   await manager.getByText("管理层只读", { exact: true }).first().waitFor();
   const managerNav = await manager.locator(".side .nav").innerText();
-  for (const label of ["总览", "调度", "人员", "统计", "配置", "审计"]) {
+  for (const label of ["总览", "调度", "人员", "统计", "配置"]) {
     if (!managerNav.includes(label)) throw new Error(`管理层只读缺少管理端页面：${label}`);
   }
-  await manager.locator('.side [data-page="request"]').click();
+  if (await manager.locator(".side [data-page]").count() !== 5) throw new Error("管理端一级入口应为五个");
+  await manager.locator('.side [data-page="settings"]').click();
+  await openSetting(manager, "数据维护");
+  await manager.locator('.audit-entry').click();
+  await manager.getByRole("heading", {level: 1, name:"审计日志"}).waitFor();
+  await manager.locator('[data-settings-return]').click();
+  await manager.locator('.audit-entry').waitFor();
+  await openAdminRequest(manager);
   if (!await manager.locator("#placeOrder").isDisabled()) throw new Error("管理层只读的下单按钮仍可操作");
   const writeResult = await manager.evaluate(async () => {
     const response = await fetch("/api/setting", {
@@ -2009,6 +2028,38 @@ async function auditMobileAccount(page, profile) {
   }, teamId);
   if (restore.status !== 200 || !restore.body.ok) throw new Error(`测试身份恢复失败：${JSON.stringify(restore)}`);
 
+  // Set up one unassigned order in the isolated smoke database, then use the admin work page.
+  const ownOrder = await admin.evaluate(async () => {
+    const group = state.groups.find(item => item.name === "灯光组");
+    await apiPost("save", { entity: "groups", record: { id: group.id, auto: 0 } });
+    await apiPost("save", { entity: "shifts", record: { name: "执行回归班", start: "05:00", end: "05:00" } });
+    await apiPost("order", { team_id: state.teams[0].id, group: group.name, when: "now",
+      task: "管理员执行回归", custom_task: "1", minutes: 10 });
+    await load();
+    return state.orders.find(item => item.task_type === "管理员执行回归").id;
+  });
+  await admin.locator('.side [data-page="dispatch"]').click();
+  await admin.locator('.workspace [data-page="work"]').click();
+  await admin.locator("#serviceGroup").selectOption("灯光组");
+  await admin.locator("#serviceShift").selectOption("执行回归班");
+  await admin.locator("#serviceSave").click();
+  await admin.locator(`[data-take="${ownOrder}"]`).click();
+  await admin.locator(`[data-start="${ownOrder}"]`).click();
+  await admin.locator(`[data-complete="${ownOrder}"]`).click();
+  await admin.locator("#doneNote").fill("现场布灯和跟播完成");
+  await admin.locator("#doneReason").fill("直播提前结束");
+  await admin.locator("#doneSubmit").click();
+  await admin.waitForFunction(id => state.orders.some(o => o.id === id && o.status === "completion_review"), ownOrder);
+  const reviewId = await admin.evaluate(id => state.orders.find(o => o.id === id).time_review.id, ownOrder);
+  await lead.evaluate(id => apiPost("time-review-resolve", {review_id:id, decision:"approve", note:"已确认收工"}), reviewId);
+  await admin.evaluate(() => load());
+  await admin.waitForFunction(id => state.orders.some(o => o.id === id && o.status === "completed" && o.assignee_id === me.open_id), ownOrder);
+  await team.evaluate(async () => {await load();navigatePage("orders")});
+  await team.locator(`#teamHistory [data-oid="${ownOrder}"][data-detail]`).first().click();
+  await team.locator("#dmDisputeBtn").waitFor();
+  await admin.setViewportSize({ width: 375, height: 812 });
+  await auditMobileLayout(admin, "admin/mobile/work");
+  process.stdout.write("Admin self-accept, start and completion passed\n");
   process.stdout.write("Closing UI smoke browser\n");
   await browser.close();
   browser = null;
