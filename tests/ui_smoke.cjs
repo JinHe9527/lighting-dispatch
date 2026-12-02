@@ -605,6 +605,9 @@ async function auditMobileAccount(page, profile) {
   await admin.locator('[data-page="settings"]').first().click();
   await admin.locator('[data-cfgsec="规则库"]').first().click();
   await admin.getByText("团队可预约天数", { exact: true }).waitFor();
+  const orderRules = admin.locator(".settings-wrap").getByText("谁可以下单？", { exact: true });
+  await orderRules.click();
+  await admin.getByText("团队账号可为绑定的直播团队向各组下单。", { exact: false }).waitFor();
   if (await admin.getByText("自动放行(推荐)", { exact: true }).count()) throw new Error("登录准入仍允许自动放行");
   await admin.locator('[data-cfgsec="数据维护"]').first().click();
   await admin.getByText("审计日志永久保留", { exact: true }).waitFor();
@@ -1851,6 +1854,8 @@ async function auditMobileAccount(page, profile) {
     if (message.type() === "error") errors.push(`team console: ${message.text()}`);
   });
   await login(team, "team");
+  await team.locator("#placeOrder").waitFor();
+  if (await team.getByText("谁可以下单？", { exact: true }).count()) throw new Error("下单页仍显示管理员权限说明");
   process.stdout.write("Team logged in\n");
   await traverseRole(team, "team");
   await auditMobilePages(team, "team", ["request", "orders", "stats"]);

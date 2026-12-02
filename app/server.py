@@ -280,6 +280,9 @@ def init_db():
         "overrun_notified": "INTEGER DEFAULT 0",
         "duration_review": "TEXT DEFAULT ''",
         "duration_assignee_id": "TEXT DEFAULT ''",
+        "booking_hold_id": "TEXT DEFAULT ''",
+        "named_request": "INTEGER DEFAULT 0",
+        "admin_override": "INTEGER DEFAULT 0",
     })
     ensure_columns(conn, "users", {"grp": "TEXT DEFAULT ''", "lead": "INTEGER DEFAULT 0",
                                     "intern": "INTEGER DEFAULT 0", "leave_until": "TEXT DEFAULT ''",
@@ -419,6 +422,19 @@ def init_db():
         conn.execute(
             "UPDATE users SET team_id=(SELECT id FROM teams ORDER BY id LIMIT 1) WHERE open_id='test:team'"
         )
+    legacy_slots = conn.execute(
+        """SELECT * FROM orders WHERE booked=1 AND status='pending'
+           AND COALESCE(booking_hold_id,'')='' AND scheduled_end>?
+           ORDER BY created_at,id""", (business.now_iso(),)
+    ).fetchall()
+    for order in legacy_slots:
+        if order["duration_assignee_id"]:
+            worker = next((w for w in business.eligible_workers(conn, order)
+                           if w["open_id"] == order["duration_assignee_id"]), None)
+        else:
+            worker = business.fair_assignee(conn, order)
+        if worker:
+            conn.execute("UPDATE orders SET booking_hold_id=? WHERE id=?", (worker["open_id"], order["id"]))
     conn.commit()
     conn.close()
 
@@ -1077,7 +1093,7 @@ def _create_task_now(row, payload):
     if not order_id:
         return
     conn = db()
-    order = conn.execute("SELECT status,assignee_id FROM orders WHERE id=?", (order_id,)).fetchone()
+    order = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
     conn.close()
     guid = row["external_id"] or ""
     if not order or order["assignee_id"] != recipient_id or order["status"] not in ("assigned", "in_progress", "completion_review"):
@@ -1089,11 +1105,9 @@ def _create_task_now(row, payload):
         return
     progress = row["progress"] or ""
     if not guid:
-        due_ms = _order_due_ms(payload.get("date"), payload.get("arrive"))
-        body = {"summary": payload.get("summary") or "派工任务", "description": payload.get("description") or ""}
-        if due_ms:
+        body = _task_fields(order)
+        if "due" in body:
             _, minutes = reminder_conf()
-            body["due"] = {"timestamp": str(due_ms), "is_all_day": False}
             body["reminders"] = [{"relative_fire_minute": minutes}]
         result = feishu_api(
             "POST", "/task/v2/tasks", token=tenant_token(),
@@ -1126,6 +1140,35 @@ def _create_task_now(row, payload):
         if result.get("code") not in (0, None):
             raise RuntimeError(result.get("msg") or "飞书失效任务清理失败")
         _persist_outbox_progress(row["id"], "task_cleaned", guid)
+
+
+def _update_task_now(row, payload):
+    conn = db()
+    try:
+        order = conn.execute("SELECT * FROM orders WHERE id=?", (payload["order_id"],)).fetchone()
+    finally:
+        conn.close()
+    if not order or not order["feishu_task_guid"] or order["assignee_id"] != row["recipient_id"]:
+        return
+    if order["status"] not in ("assigned", "in_progress", "completion_review"):
+        return
+    task = _task_fields(order)
+    result = feishu_api("PATCH", f"/task/v2/tasks/{order['feishu_task_guid']}", token=tenant_token(),
+                        body={"task": task, "update_fields": list(task)})
+    if result.get("code") not in (0, None):
+        raise RuntimeError(result.get("msg") or "飞书到岗提醒更新失败")
+
+
+def _task_fields(order):
+    start, _ = business.order_bounds(order)
+    fields = {
+        "summary": f"{order['grp']}派工 · {order['team']} · {order['task_type']}",
+        "description": f"{order['room']} · 到岗 {order['scheduled_start'] or order['arrive']}",
+    }
+    if start:
+        due_ms = int(start.replace(tzinfo=CHINA_TIMEZONE).timestamp() * 1000)
+        fields["due"] = {"timestamp": str(due_ms), "is_all_day": False}
+    return fields
 
 
 def _delete_task_now(row, payload):
@@ -1167,7 +1210,7 @@ def _calendar_room(order):
 def _calendar_event_body(order):
     start, end = _calendar_bounds(order)
     status = (
-        "超长待审核"
+        ("点名预约待审核" if dict(order).get("named_request") else "超长待审核")
         if order["duration_review"] == "pending"
         else CALENDAR_STATUS_LABEL.get(order["status"], order["status"] or "待派")
     )
@@ -1325,6 +1368,8 @@ def process_outbox_once(limit=20):
                 elif row["kind"] == "task_create":
                     if setting("reminder_on", "1") == "1":
                         _create_task_now(row, payload)
+                elif row["kind"] == "task_update":
+                    _update_task_now(row, payload)
                 elif row["kind"] == "task_delete":
                     _delete_task_now(row, payload)
                 elif row["kind"] == "calendar_sync":
@@ -1412,14 +1457,22 @@ def run_scheduled_jobs():
     try:
         grace = max(0, min(120, int(setting("book_grace_min", "15") or 15)))
         if grace:
+            cutoff = business.format_dt(now - timedelta(minutes=grace))
             stale = conn.execute(
                 """SELECT * FROM orders WHERE booked=1 AND status IN ('pending','assigned')
                    AND scheduled_start!='' AND scheduled_start<?
                    AND NOT EXISTS (
+                     SELECT 1 FROM transfers t WHERE t.order_id=orders.id AND
+                     (t.status IN ('awaiting_lead','open') OR (t.status='expired'
+                     AND t.requester_id=orders.assignee_id AND t.created_at>=orders.accepted_at)
+                     OR (t.status='accepted' AND t.accepted_by=orders.assignee_id
+                     AND t.accepted_at=orders.accepted_at AND t.accepted_at>=?))
+                   )
+                   AND NOT EXISTS (
                      SELECT 1 FROM time_reviews
                      WHERE time_reviews.order_id=orders.id AND time_reviews.status='pending'
                    )""",
-                (business.format_dt(now - timedelta(minutes=grace)),),
+                (cutoff, cutoff),
             ).fetchall()
             for order in stale:
                 conn.execute(
@@ -1695,7 +1748,7 @@ def api_state(user):
         groups = all_groups
 
     staff_sql = (
-        "SELECT open_id,name,COALESCE(alias,'') alias,avatar,grp,lead,intern,absence_type,absence_start,absence_end,"
+        "SELECT open_id,name,COALESCE(alias,'') alias,avatar,role,grp,lead,intern,absence_type,absence_start,absence_end,"
         "shift,status,task,work_hours FROM users WHERE grp!='' AND role!='team' "
         "AND COALESCE(approved,0)=1 AND COALESCE(blocked,0)=0"
     )
@@ -1752,23 +1805,26 @@ def api_state(user):
         )]
 
     order_where = (
-        "(date=? OR status IN ('pending','assigned','in_progress','completion_review') "
+        "(date=:date OR status IN ('pending','assigned','in_progress','completion_review') "
         "OR id IN (SELECT order_id FROM time_reviews WHERE status='pending'))"
     )
-    order_args = [today()]
+    order_args = {"date": today()}
     if user["role"] == "team":
-        order_where += " AND team_id=?"
-        order_args.append(business.bound_team_id(user) or -1)
+        order_where += " AND team_id=:team"
+        order_args["team"] = business.bound_team_id(user) or -1
     elif user["role"] != "admin":
-        order_where += " AND grp=?"
-        order_args.append(user.get("grp") or "__none__")
+        order_where += " AND grp=:grp"
+        order_args["grp"] = user.get("grp") or "__none__"
         if not user.get("lead"):
-            order_where += " AND (status='pending' OR assignee_id=? OR creator_id=?)"
-            order_args.extend((user["open_id"], user["open_id"]))
+            order_where += " AND " + business.STAFF_ORDER_VISIBILITY
+            order_args["viewer"] = user["open_id"]
     orders = [dict(r) for r in conn.execute(
         f"SELECT * FROM orders WHERE {order_where} ORDER BY date,arrive,id", order_args
     )]
     for o in orders:
+        o.pop("booking_hold_id", None)
+        if o["named_request"] and o["duration_assignee_id"]:
+            o["requested_name"] = amap.get(o["duration_assignee_id"], "")
         if o.get("assignee_id") and o["assignee_id"] in amap:
             o["assignee_name"] = amap[o["assignee_id"]]
         if o.get("creator_id") and o["creator_id"] in amap:
@@ -1868,17 +1924,17 @@ def api_schedule(user, params):
     frm_s, to_s = frm.strftime("%Y-%m-%d"), to.strftime("%Y-%m-%d")
     conn = db()
     sql = ("SELECT id,date,team,room,task_type,grp,arrive,minutes,assignee_id,assignee_name,status,urgent "
-           "FROM orders WHERE date>=? AND date<=?")
-    args = [frm_s, to_s]
+           "FROM orders WHERE date>=:frm AND date<=:to")
+    args = {"frm": frm_s, "to": to_s}
     if user["role"] == "team":
-        sql += " AND team_id=?"
-        args.append(business.bound_team_id(user) or -1)
+        sql += " AND team_id=:team"
+        args["team"] = business.bound_team_id(user) or -1
     elif user["role"] != "admin":
-        sql += " AND grp=?"
-        args.append(user.get("grp") or "__none__")
+        sql += " AND grp=:grp"
+        args["grp"] = user.get("grp") or "__none__"
         if not user.get("lead"):
-            sql += " AND (status='pending' OR assignee_id=? OR creator_id=?)"
-            args.extend((user["open_id"], user["open_id"]))
+            sql += " AND " + business.STAFF_ORDER_VISIBILITY
+            args["viewer"] = user["open_id"]
     sql += " ORDER BY date,arrive,id"
     rows = [dict(r) for r in conn.execute(sql, args)]
     amap = alias_map(conn)
@@ -1912,7 +1968,8 @@ def do_schedule_adjust(user, body):
         parsed_date = datetime.strptime(work_date, "%Y-%m-%d").date()
     except ValueError:
         return 400, "排班日期无效"
-    if parsed_date < datetime.strptime(today(), "%Y-%m-%d").date():
+    override = user["role"] == "admin" and body.get("override") is True
+    if not override and parsed_date < datetime.strptime(today(), "%Y-%m-%d").date():
         return 400, "不能修改已经过去的排班"
     changes = body.get("changes")
     if not isinstance(changes, list) or not changes or len(changes) > 100:
@@ -1945,7 +2002,7 @@ def do_schedule_adjust(user, body):
         if user["role"] != "admin" and (worker["grp"] or "") != (user.get("grp") or ""):
             conn.close()
             return 403, "组长只能调整本组人员排班"
-        if worker_id == user["open_id"]:
+        if not override and worker_id == user["open_id"]:
             conn.close()
             return 403, "不能调整自己的排班，请让其他管理员操作"
         current = conn.execute(
@@ -1983,28 +2040,22 @@ def do_schedule_adjust(user, body):
             continue
         orders = conn.execute(
             """SELECT * FROM orders
-               WHERE assignee_id=? AND date=?
-               AND status IN ('assigned','in_progress','completion_review')""",
-            (worker_id, work_date),
+               WHERE date=? AND ((assignee_id=? AND status IN ('assigned','in_progress','completion_review'))
+               OR (booking_hold_id=? AND booked=1 AND status='pending'))""",
+            (work_date, worker_id, worker_id),
         ).fetchall()
-        if mode == "off" and orders:
-            conn.close()
-            return 409, f"{dn(worker)} 当天还有 {len(orders)} 张工单，请先改派"
+        bounds = business.shift_bounds(work_date, shift["start"], shift["end"]) if shift else (None, None)
         for order in orders:
             order_start, order_end = business.order_bounds(order)
-            shift_start, shift_end = business.shift_bounds(
-                work_date, shift["start"], shift["end"]
-            )
-            if (
-                not order_start
-                or not order_end
-                or not shift_start
-                or not shift_end
-                or order_start < shift_start
-                or order_end > shift_end
-            ):
-                conn.close()
-                return 409, f"{dn(worker)} 的工单 #{order['id']} 超出所选班次，请先改派"
+            shift_start, shift_end = bounds
+            if order_start and order_end and shift_start and shift_end and shift_start <= order_start and order_end <= shift_end:
+                continue
+            if override:
+                if order["status"] == "assigned":
+                    conn.execute("UPDATE orders SET admin_override=1 WHERE id=?", (order["id"],))
+                continue
+            conn.close()
+            return 409, f"{dn(worker)} 的工单 #{order['id']} 超出所选班次，请先改派"
         prepared.append((worker, mode, shift_id, shift))
 
     stamp = now_iso()
@@ -3074,7 +3125,7 @@ class Handler(BaseHTTPRequestHandler):
                 allowed = upload["owner_id"] == user["open_id"] or user["role"] == "admin"
             elif upload["order_id"]:
                 order = conn.execute("SELECT * FROM orders WHERE id=?", (upload["order_id"],)).fetchone()
-                allowed = bool(order and business.can_view_order(user, order))
+                allowed = bool(order and business.can_view_order(user, order, conn))
         else:
             allowed = user["role"] == "admin"
         conn.close()
@@ -3247,14 +3298,33 @@ class Handler(BaseHTTPRequestHandler):
                 if code != 200:
                     return self._send(code, {"ok": False, "msg": result})
                 return self._send(200, {"ok": True, "data": result})
-            if path == "/api/schedule":
+            if path == "/api/order-detail":
+                user = self._user()
+                if not user or not self._approved(user):
+                    return self._send(403, {"ok": False, "msg": "请使用已获准的账号"})
+                qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                order_id = record_id(qs.get("id", [""])[0])
+                conn = db()
+                try:
+                    row = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
+                    if not row or not business.can_view_order(user, row, conn):
+                        return self._send(404, {"ok": False, "msg": "工单不存在或不可见"})
+                    order = dict(row)
+                    order.pop("booking_hold_id", None)
+                    business.attach_transfer_state(conn, [order])
+                    business.attach_time_review_state(conn, [order])
+                    return self._send(200, {"ok": True, "data": order})
+                finally:
+                    conn.close()
+            if path in ("/api/schedule", "/api/booking-workers"):
                 u = self._user()
                 if not u:
                     return self._send(401, {"ok": False, "msg": "未登录"})
                 if not self._approved(u):
                     return self._send(403, {"ok": False, "msg": "账号尚未通过管理员审核"})
                 qs = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
-                code, result = api_schedule(u, {k: v[0] for k, v in qs.items()})
+                handler = SERVICE.booking_workers if path == "/api/booking-workers" else api_schedule
+                code, result = handler(u, {k: v[0] for k, v in qs.items()})
                 if code != 200:
                     return self._send(code, {"ok": False, "msg": result})
                 return self._send(200, {"ok": True, "data": result})

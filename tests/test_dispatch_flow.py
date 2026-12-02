@@ -2,6 +2,7 @@ import json
 import os
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest import mock
@@ -785,7 +786,7 @@ class DispatchFlowTests(unittest.TestCase):
 
     def test_team_binding_choice_and_reservation_caps(self):
         body = self.order_body()
-        body["assignee"] = self.staff["open_id"]
+        body.update(when="now", assignee=self.staff["open_id"])
         code, message = server.SERVICE.order(self.team, body)
         self.assertEqual((code, message), (403, "普通下单人员不能指定工作人员"))
 
@@ -797,6 +798,127 @@ class DispatchFlowTests(unittest.TestCase):
         code, message = server.SERVICE.order(self.team, self.order_body(17))
         self.assertEqual(code, 409)
         self.assertIn("上限", message)
+
+    def test_named_booking_is_reserved_until_admin_decision(self):
+        body = dict(self.order_body(), minutes=60, assignee=self.staff["open_id"])
+        self.assertIn(self.staff["open_id"], [w["open_id"] for w in server.SERVICE.booking_workers(self.team, body)[1]])
+        self.assertEqual(server.SERVICE.order(self.team, body), (200, None))
+        order = self.latest_order()
+        self.assertFalse(order["assignee_id"])
+        self.assertEqual(order["named_request"], 1)
+        self.assertNotIn(self.staff["open_id"], [w["open_id"] for w in server.SERVICE.booking_workers(self.team, body)[1]])
+        decision = {"order_id": order["id"], "decision": "approve"}
+        self.assertEqual(server.SERVICE.edit(self.admin, {"order_id": order["id"], "at": "15:30"})[0], 200)
+        self.assertEqual(self.latest_order()["duration_review"], "pending")
+        self.assertEqual(self.latest_order()["booking_hold_id"], self.staff["open_id"])
+        self.assertEqual(server.SERVICE.review_duration(self.lead, decision)[0], 403)
+        self.assertEqual(server.SERVICE.assign(self.staff, decision)[0], 409)
+        self.assertEqual(server.SERVICE.reassign(self.admin, dict(decision, user_id=self.staff["open_id"]))[0], 409)
+        self.assertEqual(server.SERVICE.review_duration(self.admin, decision), (200, None))
+        self.assertEqual(self.latest_order()["assignee_id"], self.staff["open_id"])
+        self.assertEqual(server.SERVICE.review_duration(self.admin, decision)[0], 409)
+
+    def test_named_booking_rechecks_schedule_and_rejection_releases_hold(self):
+        body = dict(self.order_body(), minutes=60, assignee=self.staff["open_id"])
+        self.assertEqual(server.SERVICE.order(self.team, body)[0], 200)
+        oid = self.latest_order()["id"]
+        changes = [{"worker_id": self.staff["open_id"], "mode": "off"}]
+        self.assertEqual(server.do_schedule_adjust(self.admin, {"date": body["date"], "changes": changes, "override": True})[0], 200)
+        self.assertEqual(server.SERVICE.review_duration(self.admin, {"order_id": oid, "decision": "approve"})[0], 409)
+        self.assertEqual(server.SERVICE.review_duration(self.admin, {"order_id": oid, "decision": "reject"})[0], 200)
+        changes[0]["mode"] = "default"
+        self.assertEqual(server.do_schedule_adjust(self.admin, {"date": body["date"], "changes": changes})[0], 200)
+        self.assertEqual(server.SERVICE.order(self.team, body)[0], 200)
+
+    def test_concurrent_bookings_cannot_claim_the_last_slot_twice(self):
+        body = dict(self.order_body(), minutes=60)
+        conn = server.db()
+        conn.execute("UPDATE users SET intern=1 WHERE grp='灯光组' AND open_id!=?", (self.staff["open_id"],))
+        conn.commit()
+        conn.close()
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: server.SERVICE.order(self.team, body), range(2)))
+        self.assertEqual(sorted(code for code, _ in results), [200, 409])
+        self.assertIn("改约", next(msg for code, msg in results if code == 409))
+        self.assertEqual(server.SERVICE.order(self.team, dict(body, at="16:00"))[0], 200)
+
+    def test_rehearsal_arrival_across_business_day_on_create_and_edit(self):
+        body = dict(self.order_body(), when="auto", minutes=60, task="排期回归", custom_task="1")
+        conn = server.db()
+        previous = conn.execute("SELECT rehearsal FROM teams WHERE id=?", (self.team_row["id"],)).fetchone()[0]
+        conn.execute("UPDATE teams SET rehearsal='05:30' WHERE id=?", (self.team_row["id"],))
+        conn.commit()
+        conn.close()
+        try:
+            self.assertEqual(server.SERVICE.order(self.team, body)[0], 200)
+            order = self.latest_order()
+            self.assertEqual(order["scheduled_start"], server.today() + " 04:30:00")
+            self.assertEqual(order["date"], (datetime.fromisoformat(server.today()) - timedelta(days=1)).date().isoformat())
+            self.assertEqual(server.SERVICE.edit(self.team, {"order_id": order["id"], "minutes": 20})[0], 200)
+            self.assertEqual(self.latest_order()["scheduled_start"], server.today() + " 05:10:00")
+            self.assertEqual(self.latest_order()["date"], server.today())
+        finally:
+            conn = server.db()
+            conn.execute("UPDATE teams SET rehearsal=? WHERE id=?", (previous, self.team_row["id"]))
+            conn.commit()
+            conn.close()
+
+    def test_transfer_visible_only_to_invitee_and_timeout_preserves_responsibility(self):
+        body = dict(self.order_body(), assignee=self.lead["open_id"])
+        self.assertEqual(server.SERVICE.order(self.admin, body)[0], 200)
+        oid = self.latest_order()["id"]
+        self.assertEqual(server.SERVICE.request_transfer(self.lead, {
+            "order_id": oid, "reason_code": "临时生病", "target_id": self.staff["open_id"]
+        })[0], 200)
+        self.assertIn(oid, [o["id"] for o in server.api_state(self.staff)["orders"]])
+        self.assertIn(oid, [o["id"] for o in server.api_schedule(self.staff, {"range":"day","date":body["date"]})[1]["orders"]])
+        other = dict(self.staff, open_id="test:outside")
+        self.assertNotIn(oid, [o["id"] for o in server.api_state(other)["orders"]])
+        conn = server.db()
+        earlier = datetime.now() - timedelta(hours=1)
+        conn.execute("UPDATE orders SET accepted_at=?,scheduled_start=? WHERE id=?", (
+            server.business.format_dt(earlier - timedelta(minutes=10)), server.business.format_dt(earlier), oid))
+        conn.execute("UPDATE transfers SET created_at=? WHERE order_id=?", (server.business.format_dt(earlier), oid))
+        conn.commit()
+        conn.close()
+        server.run_scheduled_jobs()
+        server.run_scheduled_jobs()
+        self.assertEqual(self.latest_order()["status"], "assigned")
+        self.assertNotIn(oid, [o["id"] for o in server.api_state(self.staff)["orders"]])
+
+    def test_admin_can_change_running_assignment_and_preserve_sessions(self):
+        order = self.create_running_order()
+        body = {"order_id": order["id"], "user_id": self.lead["open_id"], "override": True}
+        self.assertEqual(server.SERVICE.reassign(self.lead, body)[0], 409)
+        self.assertEqual(server.SERVICE.reassign(self.admin, body)[0], 200)
+        self.assertEqual(self.latest_order()["status"], "in_progress")
+        self.assertEqual(self.latest_order()["assignee_id"], self.lead["open_id"])
+        conn = server.db()
+        sessions = conn.execute("SELECT worker_id,ended_at FROM work_sessions WHERE order_id=? ORDER BY id", (order["id"],)).fetchall()
+        conn.close()
+        self.assertEqual([row["worker_id"] for row in sessions], [self.staff["open_id"], self.lead["open_id"]])
+        self.assertTrue(sessions[0]["ended_at"])
+        self.assertFalse(sessions[1]["ended_at"])
+        self.assertEqual(server.SERVICE.edit(self.admin, {"order_id": order["id"], "minutes": 40, "at": "12:10"})[0], 200)
+        self.assertEqual(self.latest_order()["arrive"], "12:10")
+
+    def test_admin_reschedule_updates_existing_feishu_reminder(self):
+        body = dict(self.order_body(), assignee=self.staff["open_id"])
+        self.assertEqual(server.SERVICE.order(self.admin, body)[0], 200)
+        order = self.latest_order()
+        conn = server.db()
+        conn.execute("UPDATE orders SET feishu_task_guid='test-guid' WHERE id=?", (order["id"],))
+        conn.commit()
+        conn.close()
+        self.assertEqual(server.SERVICE.edit(self.admin, {"order_id": order["id"], "at": "02:30", "minutes": 30})[0], 200)
+        conn = server.db()
+        item = conn.execute("SELECT * FROM notification_outbox WHERE kind='task_update'").fetchone()
+        conn.close()
+        with mock.patch.object(server, "tenant_token", return_value="test"), mock.patch.object(server, "feishu_api", return_value={"code": 0}) as send:
+            server._update_task_now(item, json.loads(item["payload"]))
+        self.assertEqual(send.call_args.args, ("PATCH", "/task/v2/tasks/test-guid"))
+        expected = (datetime.fromisoformat(body["date"]) + timedelta(days=1, hours=2, minutes=30)).replace(tzinfo=server.CHINA_TIMEZONE)
+        self.assertEqual(send.call_args.kwargs["body"]["task"]["due"]["timestamp"], str(int(expected.timestamp()*1000)))
 
     def test_staff_order_is_always_assigned_to_self(self):
         body = self.order_body(15, "staff")
@@ -864,6 +986,9 @@ class DispatchFlowTests(unittest.TestCase):
         )
         self.assertEqual(code, 409)
         self.assertIn("先由组长或管理员审核", message)
+        self.assertEqual(server.SERVICE.reassign(self.admin, {
+            "order_id": order["id"], "user_id": self.staff["open_id"], "override": True
+        })[0], 409)
 
         self.assertEqual(
             server.SERVICE.review_duration(
@@ -1246,6 +1371,9 @@ class DispatchFlowTests(unittest.TestCase):
         )
         self.assertEqual(code, 409)
         self.assertIn("忙碌", message)
+        self.assertEqual(server.do_save(self.lead, {
+            "entity": "users", "record": {"open_id": self.staff["open_id"], "status": "busy"}
+        })[0], 200)
         self.assertEqual(server.SERVICE.start(self.staff, {"order_id": order["id"]}), (200, None))
 
     def test_state_machine_and_transfer_handoff(self):

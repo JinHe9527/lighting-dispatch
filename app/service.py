@@ -38,14 +38,6 @@ class DispatchService:
         return f"{hour:02d}:{minute:02d}" if 0 <= hour <= 23 and 0 <= minute <= 59 else ""
 
     @staticmethod
-    def _subtract(value, minutes):
-        total = business.minute_of_day(value)
-        if total is None:
-            return ""
-        result = (total - int(minutes)) % 1440
-        return f"{result // 60:02d}:{result % 60:02d}"
-
-    @staticmethod
     def _timestamp(value):
         text = str(value or "").strip().replace("T", " ")
         if len(text) == 16:
@@ -193,6 +185,40 @@ class DispatchService:
             claimed.append(row)
         return claimed, None
 
+    def booking_workers(self, user, params):
+        if user["role"] != "team" or not business.bound_team_id(user):
+            return 403, "仅绑定团队的账号可查询预约灯光师"
+        date = str(params.get("date", ""))
+        at = self._hm(params.get("at"))
+        try:
+            minutes = int(params.get("minutes", 0))
+        except (TypeError, ValueError):
+            return 400, "预计时长无效"
+        start, end = business.schedule_bounds(date, at, minutes)
+        if not start or not 10 <= minutes <= 720 or start <= datetime.now():
+            return 400, "请选择未来时段和有效工时"
+        horizon = max(1, min(31, int(self.setting("book_horizon_days", "7") or 7)))
+        if date > (datetime.fromisoformat(self.today()) + timedelta(days=horizon)).date().isoformat():
+            return 400, f"请选择未来 {horizon} 天内的时段"
+        draft = {"grp": "灯光组", "date": date, "arrive": at, "minutes": minutes}
+        conn = self.db()
+        try:
+            return 200, [{"open_id": w["open_id"], "name": business.display_name(w)}
+                         for w in business.eligible_workers(conn, draft)]
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _reserve_capacity(conn, order, worker=None):
+        """Reserve one worker's time for a booking, without assigning responsibility."""
+        if not order["booked"]:
+            return None
+        candidate = worker or business.fair_assignee(conn, order)
+        if candidate is None:
+            return "该时段没有能覆盖完整工时的空余人员，请改约其他时段"
+        conn.execute("UPDATE orders SET booking_hold_id=? WHERE id=?", (candidate["open_id"], order["id"]))
+        return None
+
     def order(self, user, body):
         grp = (body.get("group") or "").strip()
         task_type = (body.get("task") or "").strip()
@@ -250,8 +276,10 @@ class DispatchService:
                 base_time = self._hm(str(team["rehearsal"] or "").split("/", 1)[0]) or self._hm(team["onair"])
                 if not base_time:
                     return 400, "该团队没有排期时间，请改用立即或预约"
-                arrive = self._subtract(base_time, minutes + buffer)
-                order_date = self.today()
+                anchor = business.schedule_start(self.today(), base_time)
+                arrival = anchor - timedelta(minutes=minutes + buffer)
+                arrive = arrival.strftime("%H:%M")
+                order_date = (arrival - timedelta(hours=5)).date().isoformat()
             else:
                 return 400, "下单时间方式无效"
 
@@ -318,7 +346,9 @@ class DispatchService:
             order = self._order_dict(conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone())
 
             requested_assignee = (body.get("assignee") or "").strip()
-            can_choose = business.is_manager(user, grp)
+            named_request = bool(requested_assignee and booked and user["role"] == "team" and grp == "灯光组")
+            override = bool(user["role"] == "admin" and body.get("override") is True and requested_assignee)
+            can_choose = business.is_manager(user, grp) or named_request
             worker = None
             self_order = user["role"] == "staff" and not user.get("lead")
             if self_order:
@@ -336,35 +366,45 @@ class DispatchService:
             elif requested_assignee and can_choose:
                 worker = conn.execute("SELECT * FROM users WHERE open_id=?", (requested_assignee,)).fetchone()
                 if not worker:
-                    return 400, "指派人员不存在"
+                    return (409, "所选灯光师已不可用，请另选人员或改约") if named_request else (400, "指派人员不存在")
                 require_now = start <= datetime.now() + timedelta(minutes=15)
                 block = business.assignment_block(
-                    conn, worker, order, require_available_now=require_now
+                    conn, worker, order, require_available_now=require_now, override=override
                 )
                 if block:
-                    return 409, block
+                    return 409, "所选灯光师已不可用，请另选人员或改约" if named_request else block
             elif requested_assignee and not can_choose:
                 return 403, "普通下单人员不能指定工作人员"
             elif conn.execute("SELECT COALESCE(auto,0) auto FROM groups WHERE name=?", (grp,)).fetchone()["auto"]:
                 worker = business.fair_assignee(conn, order)
 
+            capacity_error = self._reserve_capacity(conn, order, worker)
+            if capacity_error:
+                return 409, capacity_error
+            if override:
+                conn.execute("UPDATE orders SET admin_override=1 WHERE id=?", (order_id,))
+            if named_request:
+                duration_review = "pending"
+                conn.execute("UPDATE orders SET named_request=1,duration_review='pending' WHERE id=?", (order_id,))
+            review_label = "点名预约" if named_request else "超长任务"
             if duration_review == "pending":
                 conn.execute(
                     "UPDATE orders SET duration_assignee_id=? WHERE id=?",
                     (worker["open_id"] if worker else "", order_id),
                 )
-                business.add_event(conn, order_id, "超长任务待审核", user, "", "pending", f"{task_type} · {minutes}分钟")
+                business.add_event(conn, order_id, review_label + "待审核", user, "", "pending",
+                                   f"{task_type} · {minutes}分钟" + (f" · 申请 {business.display_name(worker)}" if named_request else ""))
                 reviewers = conn.execute(
                     """SELECT open_id FROM users WHERE COALESCE(approved,0)=1 AND COALESCE(blocked,0)=0
                        AND ((role='admin' AND COALESCE(read_only,0)=0)
-                            OR (role='staff' AND COALESCE(lead,0)=1 AND grp=?))""",
-                    (grp,),
+                            OR (?=0 AND role='staff' AND COALESCE(lead,0)=1 AND grp=?))""",
+                    (int(named_request), grp,),
                 ).fetchall()
                 for reviewer in reviewers:
                     business.queue_notification(
                         conn,
                         reviewer["open_id"],
-                        f"超4小时任务待审核：{grp} · {team['name']} · {task_type} · {minutes}分钟\n{self.base_url}",
+                        f"{review_label}待审核：{grp} · {team['name']} · {task_type} · {minutes}分钟\n{self.base_url}",
                         f"order:{order_id}:duration-review",
                         urgent=True,
                     )
@@ -403,28 +443,33 @@ class DispatchService:
             order = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
             if not order:
                 return 404, "工单不存在"
+            label = "点名预约" if order["named_request"] else "超长任务"
+            if order["named_request"] and user["role"] != "admin":
+                return 403, "点名预约仅管理员可以审核"
             if not business.is_manager(user, order["grp"]):
                 return 403, "仅本组组长或管理员可审核超长任务"
             if order["status"] != "pending" or order["duration_review"] != "pending":
                 return 409, "该任务已经审核或不再待审核"
             if decision == "reject":
-                reason = (body.get("reason") or "超长任务审核未通过").strip()[:500]
+                reason = (body.get("reason") or f"{label}审核未通过").strip()[:500]
                 conn.execute(
                     """UPDATE orders SET status='cancelled',duration_review='rejected',cancel_reason=?,
                        cancelled_at=?,duration_assignee_id='',version=version+1 WHERE id=?""",
                     (reason, business.now_iso(), order_id),
                 )
-                business.add_event(conn, order_id, "驳回超长任务", user, "pending", "cancelled", reason)
+                business.add_event(conn, order_id, f"驳回{label}", user, "pending", "cancelled", reason)
                 if order["creator_id"]:
                     business.queue_notification(
                         conn,
                         order["creator_id"],
-                        f"超长任务未通过：{order['team']} · {order['task_type']} · {reason}",
+                        f"{label}未通过：{order['team']} · {order['task_type']} · {reason}",
                         f"order:{order_id}:duration-rejected",
                     )
                 conn.commit()
                 return 200, None
 
+            if order["booked"] and business.order_bounds(order)[0] <= datetime.now():
+                return 409, "预约开始时间已过，请驳回后改约"
             worker = None
             requested_id = (order["duration_assignee_id"] or "").strip()
             if requested_id:
@@ -434,7 +479,7 @@ class DispatchService:
                 if not candidate:
                     return 409, "原定负责人不存在，请驳回后重新下单"
                 block = business.assignment_block(
-                    conn, candidate, order, require_available_now=require_now
+                    conn, candidate, order, ignore_order_id=order_id, require_available_now=require_now
                 )
                 if block:
                     return 409, f"原定负责人当前无法承担该任务：{block}"
@@ -445,6 +490,9 @@ class DispatchService:
                 ).fetchone()
                 if auto and auto["auto"]:
                     worker = business.fair_assignee(conn, order)
+            capacity_error = self._reserve_capacity(conn, order, worker)
+            if capacity_error:
+                return 409, capacity_error
             if worker:
                 stamp = business.now_iso()
                 conn.execute(
@@ -454,7 +502,7 @@ class DispatchService:
                 )
                 conn.execute("UPDATE users SET last_assigned_at=? WHERE open_id=?", (stamp, worker["open_id"]))
                 updated = self._order_dict(conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone())
-                self._queue_assignment(conn, updated, worker, "超长任务审核通过")
+                self._queue_assignment(conn, updated, worker, f"{label}审核通过")
             else:
                 conn.execute(
                     """UPDATE orders SET duration_review='approved',duration_assignee_id='',
@@ -464,14 +512,14 @@ class DispatchService:
                 updated = self._order_dict(conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone())
                 self._queue_open_order(conn, updated)
             business.add_event(
-                conn, order_id, "通过超长任务", user, "pending", updated["status"],
+                conn, order_id, f"通过{label}", user, "pending", updated["status"],
                 f"{order['minutes']}分钟",
             )
             if order["creator_id"]:
                 business.queue_notification(
                     conn,
                     order["creator_id"],
-                    f"超长任务已通过：{order['team']} · {order['task_type']} · {order['minutes']}分钟",
+                    f"{label}已通过：{order['team']} · {order['task_type']} · {order['minutes']}分钟",
                     f"order:{order_id}:duration-approved",
                 )
             conn.commit()
@@ -492,7 +540,7 @@ class DispatchService:
             if order["status"] != "pending":
                 return 409, "只有待派工订单可以接单或指派"
             if order["duration_review"] == "pending":
-                return 409, "超过4小时的任务需先由组长或管理员审核"
+                return 409, "点名预约需先由管理员审核" if order["named_request"] else "超过4小时的任务需先由组长或管理员审核"
             target_id = (body.get("user_id") or "").strip()
             if target_id:
                 if not business.can_manage_order(user, order):
@@ -506,10 +554,12 @@ class DispatchService:
                 return 400, "负责人不存在"
             start, _ = business.order_bounds(order)
             require_now = bool(start and start <= datetime.now() + timedelta(minutes=15))
-            block = business.assignment_block(conn, worker, order, require_available_now=require_now)
+            override = bool(target_id and user["role"] == "admin" and body.get("override") is True)
+            block = business.assignment_block(conn, worker, order, order_id, require_now, override=override)
             if block:
                 return 409, block
             stamp = business.now_iso()
+            conn.execute("UPDATE orders SET admin_override=? WHERE id=?", (int(override), order_id))
             changed = conn.execute(
                 """UPDATE orders SET assignee_id=?,assignee_name=?,status='assigned',accepted_at=?,version=version+1
                    WHERE id=? AND status='pending'""",
@@ -537,6 +587,8 @@ class DispatchService:
             order = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
             if not order:
                 return 404, "工单不存在"
+            if order["duration_review"] == "pending":
+                return 409, "工单待审核，请先完成审核"
             if order["status"] != "assigned":
                 return 409, "只有已指派且未开始的订单可以开始"
             if order["assignee_id"] != user["open_id"]:
@@ -545,7 +597,8 @@ class DispatchService:
             if not worker:
                 return 404, "工作人员不存在"
             block = business.assignment_block(
-                conn, worker, order, ignore_order_id=order_id, require_available_now=True
+                conn, worker, order, ignore_order_id=order_id, require_available_now=True,
+                starting=True, override=bool(order["admin_override"])
             )
             if block:
                 return 409, block
@@ -590,6 +643,8 @@ class DispatchService:
             order = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
             if not order:
                 return 404, "工单不存在"
+            if order["duration_review"] == "pending":
+                return 409, "工单待审核，请先完成审核"
             if order["status"] != "assigned" or order["started_at"]:
                 return 409, "只有尚未开始的已指派订单可以补报开始"
             if order["assignee_id"] != user["open_id"]:
@@ -755,6 +810,8 @@ class DispatchService:
             proposed = corrected or business.parse_dt(review["proposed_at"])
 
             if review["kind"] == "retro_start":
+                if decision == "approve" and order["duration_review"] == "pending":
+                    return 409, "工单待审核，请先完成审核"
                 if order["status"] != "assigned" or order["started_at"]:
                     return 409, "工单开始状态已经变化"
                 if decision == "reopen":
@@ -773,7 +830,7 @@ class DispatchService:
                         worker,
                         order,
                         ignore_order_id=order["id"],
-                        require_available_now=True,
+                        require_available_now=True, starting=True, override=bool(order["admin_override"]),
                     )
                     if block:
                         return 409, block
@@ -992,9 +1049,17 @@ class DispatchService:
                 return 404, "工单不存在"
             if not business.can_manage_order(user, order):
                 return 403, "只有管理员或本组组长可以改派"
-            if order["status"] not in ("pending", "assigned"):
+            override = user["role"] == "admin" and body.get("override") is True
+            running = order["status"] == "in_progress"
+            if target_id and order["duration_review"] == "pending":
+                return 409, "工单待审核，请先完成审核"
+            if order["status"] not in ("pending", "assigned") and not (running and override and target_id):
                 return 409, "任务开始后必须使用转包流程，不能直接改派"
-            if business.active_transfer(conn, order_id):
+            if business.active_time_review(conn, order_id):
+                return 409, "请先处理该工单的时间核实，再改派"
+            if override:
+                business.close_active_transfers(conn, order_id, "withdrawn")
+            elif business.active_transfer(conn, order_id):
                 return 409, "该订单有待处理的转包申请，请先审批、接受或撤回"
             old_id = order["assignee_id"] or ""
             old_status = order["status"]
@@ -1002,12 +1067,13 @@ class DispatchService:
                 if old_status != "assigned":
                     return 409, "订单已经处于待派工状态"
                 conn.execute(
-                    """UPDATE orders SET assignee_id='',assignee_name='',status='pending',accepted_at='',
+                    """UPDATE orders SET booking_hold_id=assignee_id,admin_override=0,assignee_id='',assignee_name='',status='pending',accepted_at='',
                        version=version+1 WHERE id=?""",
                     (order_id,),
                 )
                 business.add_event(conn, order_id, "撤回指派", user, "assigned", "pending", "重新进入待派池")
-                self._queue_open_order(conn, self._order_dict(conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()))
+                if order["duration_review"] != "pending":
+                    self._queue_open_order(conn, self._order_dict(conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()))
             else:
                 if target_id == old_id:
                     return 400, "该成员已经是负责人"
@@ -1021,19 +1087,31 @@ class DispatchService:
                     worker,
                     order,
                     ignore_order_id=order_id,
-                    require_available_now=require_now,
+                    require_available_now=require_now, override=override,
                 )
                 if block:
                     return 409, block
                 stamp = business.now_iso()
+                if running:
+                    if self._worker_has_open_session(conn, target_id, order_id):
+                        return 409, "该人员正在执行另一工单，请先交接原任务"
+                    conn.execute("UPDATE work_sessions SET ended_at=?,end_reason='transferred' WHERE order_id=? AND ended_at=''",
+                                 (stamp, order_id))
+                    conn.execute("INSERT INTO work_sessions(order_id,worker_id,started_at) VALUES(?,?,?)",
+                                 (order_id, target_id, stamp))
+                    conn.execute("UPDATE users SET status='busy',task=? WHERE open_id=?",
+                                 (f"{order['team']} · {order['room']}", target_id))
+                new_status = "in_progress" if running else "assigned"
                 conn.execute(
-                    """UPDATE orders SET assignee_id=?,assignee_name=?,status='assigned',accepted_at=?,
+                    """UPDATE orders SET assignee_id=?,assignee_name=?,status=?,accepted_at=?,admin_override=?,
                        version=version+1 WHERE id=?""",
-                    (target_id, business.display_name(worker), stamp, order_id),
+                    (target_id, business.display_name(worker), new_status, stamp, int(override), order_id),
                 )
                 conn.execute("UPDATE users SET last_assigned_at=? WHERE open_id=?", (stamp, target_id))
+                if running:
+                    self._release_worker(conn, old_id)
                 updated = self._order_dict(conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone())
-                business.add_event(conn, order_id, "改派", user, old_status, "assigned", f"{order['assignee_name'] or '未指派'} → {business.display_name(worker)}")
+                business.add_event(conn, order_id, "管理员直接改派" if override else "改派", user, old_status, new_status, f"{order['assignee_name'] or '未指派'} → {business.display_name(worker)}")
                 self._queue_assignment(conn, updated, worker, "订单已改派给你")
             if order["feishu_task_guid"]:
                 business.queue_task_operation(
@@ -1134,10 +1212,10 @@ class DispatchService:
             )
             if not creator_can_edit and not business.can_manage_order(user, order):
                 return 403, "无权编辑该订单"
-            if order["status"] != "pending":
+            if order["status"] != "pending" and user["role"] != "admin":
                 return 409, "只有待派工订单可以编辑"
-            if order["duration_review"] == "pending":
-                return 409, "超长任务审核中；如需修改，请先取消后重新下单"
+            if order["duration_review"] == "pending" and user["role"] != "admin":
+                return 409, "工单审核中，请先通过或驳回申请"
             task_type = (body.get("task") or order["task_type"] or "").strip()
             if not task_type:
                 return 400, "任务不能为空"
@@ -1160,15 +1238,26 @@ class DispatchService:
                 and self.setting("rule_biange_media", "1") == "1"
             ):
                 return 400, "编歌/编新歌任务必须上传歌曲音频或视频"
+            order_date = order["date"]
             arrive = order["arrive"]
             base_time = order["base_time"]
-            if not order["booked"] and base_time and base_time != order["arrive"]:
-                team = conn.execute("SELECT * FROM teams WHERE id=?", (order["team_id"],)).fetchone()
-                if team:
-                    arrive = self._subtract(base_time, minutes + buffer)
-            start, end = business.schedule_bounds(order["date"], arrive, minutes)
+            if user["role"] == "admin" and ("date" in body or "at" in body):
+                order_date = str(body.get("date") or order_date)
+                arrive = self._hm(body.get("at") or arrive)
+                base_time = arrive
+            elif not order["booked"] and base_time and base_time != arrive:
+                old_start, _ = business.order_bounds(order)
+                anchor = old_start.replace(hour=int(base_time[:2]), minute=int(base_time[3:]), second=0)
+                if anchor < old_start:
+                    anchor += timedelta(days=1)
+                arrival = anchor - timedelta(minutes=minutes + buffer)
+                arrive = arrival.strftime("%H:%M")
+                order_date = (arrival - timedelta(hours=5)).date().isoformat()
+            start, end = business.schedule_bounds(order_date, arrive, minutes)
             if not start or not end:
                 return 400, "更新后的订单时间无效"
+            if order["booked"] and user["role"] == "team" and start <= datetime.now():
+                return 409, "预约开始时间已过，请改约其他时段"
             if order["booked"] and user["role"] == "team":
                 day_cap = max(0, min(1440, int(self.setting("book_team_day_min", "240") or 240)))
                 used = conn.execute(
@@ -1182,34 +1271,54 @@ class DispatchService:
             urgent = order["urgent"]
             if business.is_manager(user, order["grp"]) and "urgent" in body:
                 urgent = 1 if str(body.get("urgent")) in ("1", "true", "on", "yes") else 0
-            duration_review = (
-                "pending" if minutes > 240 and not business.is_manager(user, order["grp"]) else "approved"
-            )
+            duration_review = order["duration_review"]
+            if order["status"] == "pending" and duration_review != "pending":
+                duration_review = "pending" if minutes > 240 and not business.is_manager(user, order["grp"]) else "approved"
             conn.execute(
-                """UPDATE orders SET task_type=?,minutes=?,arrive=?,urgent=?,scheduled_start=?,scheduled_end=?,
+                """UPDATE orders SET task_type=?,minutes=?,date=?,arrive=?,base_time=?,urgent=?,scheduled_start=?,scheduled_end=?,
                    duration_review=?,version=version+1 WHERE id=?""",
                 (
-                    task_type, minutes, arrive, urgent, business.format_dt(start), business.format_dt(end),
+                    task_type, minutes, order_date, arrive, base_time, urgent, business.format_dt(start), business.format_dt(end),
                     duration_review, order_id,
                 ),
             )
-            event_type = "编辑后待超长审核" if duration_review == "pending" else "编辑工单"
+            if order["booked"] and order["status"] == "pending":
+                updated = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
+                candidate = None
+                if duration_review == "pending" and updated["duration_assignee_id"]:
+                    candidate = conn.execute("SELECT * FROM users WHERE open_id=?", (updated["duration_assignee_id"],)).fetchone()
+                    if not candidate or business.assignment_block(conn, candidate, updated, order_id,
+                            start <= datetime.now() + timedelta(minutes=15)):
+                        return 409, "原申请人员无法覆盖调整后的时段，请改约或驳回申请"
+                error = self._reserve_capacity(conn, updated, candidate)
+                if error:
+                    return 409, error
+            if order["status"] in ("assigned", "in_progress", "completion_review") and user["role"] == "admin":
+                business.queue_task_operation(conn, "task_update", order["assignee_id"], {"order_id": order_id},
+                                              f"order:{order_id}:task-edit:v{order['version'] + 1}")
+                if order["status"] == "assigned" and (business.format_dt(start) != order["scheduled_start"] or minutes != order["minutes"]):
+                    conn.execute("UPDATE orders SET admin_override=1 WHERE id=?", (order_id,))
+                business.queue_notification(conn, order["assignee_id"],
+                    f"工单 #{order_id} 已调整：{task_type} · {start:%m-%d %H:%M} · {minutes}分钟",
+                    f"order:{order_id}:edited:v{order['version'] + 1}")
+            review_label = "点名预约" if order["named_request"] else "超长任务"
+            event_type = f"编辑后待审核（{review_label}）" if duration_review == "pending" else "编辑工单"
             business.add_event(
-                conn, order_id, event_type, user, "pending", "pending",
-                f"{task_type} · {minutes}分钟 · {arrive}",
+                conn, order_id, event_type, user, order["status"], order["status"],
+                f"{task_type} · {minutes}分钟 · {start:%Y-%m-%d %H:%M}",
             )
             if duration_review == "pending":
                 reviewers = conn.execute(
                     """SELECT open_id FROM users WHERE COALESCE(approved,0)=1 AND COALESCE(blocked,0)=0
                        AND ((role='admin' AND COALESCE(read_only,0)=0)
-                            OR (role='staff' AND COALESCE(lead,0)=1 AND grp=?))""",
-                    (order["grp"],),
+                            OR (?=0 AND role='staff' AND COALESCE(lead,0)=1 AND grp=?))""",
+                    (order["named_request"], order["grp"]),
                 ).fetchall()
                 for reviewer in reviewers:
                     business.queue_notification(
                         conn,
                         reviewer["open_id"],
-                        f"超4小时任务待审核：{order['grp']} · {order['team']} · {task_type} · {minutes}分钟\n{self.base_url}",
+                        f"{review_label}待审核：{order['grp']} · {order['team']} · {task_type} · {minutes}分钟\n{self.base_url}",
                         f"order:{order_id}:duration-review:v{order['version'] + 1}",
                         urgent=True,
                     )
@@ -1238,6 +1347,8 @@ class DispatchService:
             order = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
             if not order:
                 return 404, "工单不存在"
+            if order["duration_review"] == "pending":
+                return 409, "工单待审核，请先完成审核"
             if order["assignee_id"] != user["open_id"]:
                 return 403, "只有当前负责人可以发起转包"
             if order["status"] not in ("assigned", "in_progress"):

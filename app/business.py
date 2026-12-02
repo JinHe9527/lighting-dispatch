@@ -390,7 +390,12 @@ def bound_team_id(user):
         return 0
 
 
-def can_view_order(user, order):
+STAFF_ORDER_VISIBILITY = """(status='pending' OR assignee_id=:viewer OR creator_id=:viewer OR EXISTS (
+    SELECT 1 FROM transfers t WHERE t.order_id=orders.id AND t.status='open'
+    AND t.requester_id!=:viewer AND (t.target_id='' OR t.target_id=:viewer)))"""
+
+
+def can_view_order(user, order, conn=None):
     if user["role"] == "admin":
         return True
     if user["role"] == "team":
@@ -404,6 +409,10 @@ def can_view_order(user, order):
             order["assignee_id"] == user["open_id"]
             or order["creator_id"] == user["open_id"]
             or order["status"] == "pending"
+            or (conn is not None and conn.execute(
+                "SELECT 1 FROM orders WHERE id=:id AND " + STAFF_ORDER_VISIBILITY,
+                {"id": order["id"], "viewer": user["open_id"]},
+            ).fetchone() is not None)
         )
     )
 
@@ -500,7 +509,7 @@ def add_event(conn, order_id, event_type, user, from_status="", to_status="", de
     )
 
 
-def assignment_block(conn, worker, order, ignore_order_id=None, require_available_now=False):
+def assignment_block(conn, worker, order, ignore_order_id=None, require_available_now=False, *, starting=False, override=False):
     grp = order["grp"] or ""
     if worker["role"] == "team" or not (worker["grp"] or ""):
         return "对方不是可派工成员"
@@ -512,6 +521,8 @@ def assignment_block(conn, worker, order, ignore_order_id=None, require_availabl
         return f"{display_name(worker)} 尚未通过账号审核"
     if worker["blocked"]:
         return f"{display_name(worker)} 的账号已被禁止访问"
+    if override:
+        return None
     absence_type = absence_type_on(worker, order["date"])
     if absence_type:
         return f"{display_name(worker)} 当天{ABSENCE_LABELS[absence_type]}"
@@ -533,19 +544,26 @@ def assignment_block(conn, worker, order, ignore_order_id=None, require_availabl
     if start < shift_start or end > shift_end:
         return f"订单 {start:%H:%M}–{end:%H:%M} 超出 {display_name(worker)} 的班次"
 
-    args = [worker["open_id"], format_dt(end), format_dt(start)]
+    args = [worker["open_id"], worker["open_id"], format_dt(end), format_dt(start)]
     sql = (
         "SELECT id,team,scheduled_start,scheduled_end FROM orders "
-        "WHERE assignee_id=? AND status IN ('assigned','in_progress','completion_review') "
+        "WHERE ((assignee_id=? AND status IN ('assigned','in_progress','completion_review')) "
+        "OR (booking_hold_id=? AND booked=1 AND status='pending')) "
         "AND scheduled_start<? AND scheduled_end>?"
     )
     if ignore_order_id:
         sql += " AND id!=?"
         args.append(ignore_order_id)
+    if starting:
+        # An admin may have scheduled another overlapping job. The actual timer
+        # still permits only one open work session for this person.
+        sql += " AND COALESCE(admin_override,0)=0"
     conflict = conn.execute(sql + " LIMIT 1", args).fetchone()
     if conflict:
         return f"与工单 #{conflict['id']}（{conflict['team']}）时间冲突"
 
+    if starting and worker["status"] == "busy" and worker["open_id"] == order["assignee_id"]:
+        return None
     if require_available_now and worker["status"] in ("rest", "off", "check", "busy"):
         labels = {"rest": "小休", "off": "下班", "check": "巡检", "busy": "忙碌"}
         return f"{display_name(worker)} 当前状态为{labels.get(worker['status'], worker['status'])}"
@@ -561,6 +579,8 @@ def display_name(user):
 
 
 def eligible_workers(conn, order, ignore_order_id=None):
+    if ignore_order_id is None and "id" in order.keys():
+        ignore_order_id = order["id"]
     result = []
     rows = conn.execute(
         """SELECT * FROM users WHERE grp=? AND role!='team'

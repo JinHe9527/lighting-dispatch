@@ -63,11 +63,11 @@ Page({
     const selfAssigned = order.assignee_id === me.open_id;
     return {
       ...order,
-      statusText: statusLabel(order.status),
+      statusText: order.duration_review === "pending" ? (order.named_request ? "点名待管理员审核" : "超长任务待审核") : statusLabel(order.status),
       dateText: shortDate(order.date),
       timeText: shortTime(order.arrive || order.scheduled_start),
-      canAssign: order.status === "pending" && me.role === "staff" && me.grp === order.grp,
-      canManageAssign: order.status === "pending" && manager,
+      canAssign: order.duration_review !== "pending" && order.status === "pending" && me.role === "staff" && me.grp === order.grp,
+      canManageAssign: order.duration_review !== "pending" && order.status === "pending" && manager,
       canStart: order.status === "assigned" && selfAssigned,
       canComplete: order.status === "in_progress" && selfAssigned,
       canCancel: !["completed", "cancelled", "abnormal"].includes(order.status) && (

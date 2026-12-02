@@ -87,22 +87,36 @@ Page({
       return;
     }
     const task = this.data.tasks[value];
-    this.setData({ taskIndex: value, useCustomTask: false, minutes: Number(task.minutes) || 30 });
+    this.setData({ taskIndex: value, useCustomTask: false, minutes: Number(task.minutes) || 30 }, () => this.refreshAssignees());
   },
 
   toggleCustomTask() {
     this.setData({ useCustomTask: !this.data.useCustomTask, customTask: "" });
   },
 
-  refreshAssignees() {
+  async refreshAssignees() {
+    const queryId = this.queryId = (this.queryId || 0) + 1;
     const group = this.data.groups[this.data.groupIndex];
     const me = this.data.me || {};
     const canChoose = me.role === "admin" || (me.role === "staff" && me.lead);
-    const candidates = canChoose
+    let candidates = canChoose
       ? (this.data.state.staff || []).filter((person) => person.grp === (group && group.name) && !person.intern)
       : [];
+    let availability = "";
+    if (me.role === "team" && this.data.when === "book" && group && group.name === "灯光组") {
+      const { date, at, minutes } = this.data;
+      this.setData({ assignees: [{ open_id: "", name: "不点名" }], assigneeIndex: 0, availability: "正在查询空余灯光师…" });
+      try {
+        const result = await app.get(`/api/booking-workers?date=${encodeURIComponent(date)}&at=${encodeURIComponent(at)}&minutes=${minutes}`);
+        candidates = result.data;
+        availability = candidates.length ? "点名预约由管理员审核，通过后派工。" : "没有能覆盖该时段的灯光师，请改约。";
+      } catch (error) {
+        availability = error.message;
+      }
+    }
+    if (queryId !== this.queryId) return;
     this.setData({
-      staff: candidates,
+      availability, staff: candidates,
       assignees: [{ open_id: "", name: "自动/暂不指派" }, ...candidates],
       assigneeIndex: 0,
     });
@@ -113,12 +127,12 @@ Page({
   },
 
   selectWhen(event) {
-    this.setData({ when: event.currentTarget.dataset.when });
+    this.setData({ when: event.currentTarget.dataset.when }, () => this.refreshAssignees());
   },
 
-  changeDate(event) { this.setData({ date: event.detail.value }); },
-  changeTime(event) { this.setData({ at: event.detail.value }); },
-  changeMinutes(event) { this.setData({ minutes: Math.max(10, Math.min(720, Number(event.detail.value) || 30)) }); },
+  changeDate(event) { this.setData({ date: event.detail.value }, () => this.refreshAssignees()); },
+  changeTime(event) { this.setData({ at: event.detail.value }, () => this.refreshAssignees()); },
+  changeMinutes(event) { this.setData({ minutes: Math.max(10, Math.min(720, Number(event.detail.value) || 30)) }, () => this.refreshAssignees()); },
   changeNote(event) { this.setData({ note: event.detail.value || "" }); },
   changeCustomTask(event) { this.setData({ customTask: event.detail.value || "" }); },
   changeUrgent(event) { this.setData({ urgent: Boolean(event.detail.value) }); },
@@ -181,6 +195,7 @@ Page({
         note: this.data.note.trim(),
         urgent: this.data.urgent ? "1" : "0",
         assignee: assignee && assignee.open_id,
+        override: this.data.me.role === "admin" && Boolean(assignee && assignee.open_id),
         upload_tokens: uploadTokens,
       });
       app.globalData.state = null;
