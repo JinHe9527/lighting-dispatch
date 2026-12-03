@@ -74,7 +74,7 @@ if [ ! -d "$PACKAGE_DIR/app" ]; then
 fi
 
 for file in \
-  server.py business.py service.py index.html booking-voices.zip manifest.webmanifest \
+  server.py business.py service.py index.html booking-voices.zip sw.js manifest.webmanifest \
   app-icon.svg app-icon-180.png app-icon-192.png app-icon-512.png \
   vendor/lucide.min.js; do
   if [ ! -f "$PACKAGE_DIR/app/$file" ]; then
@@ -119,7 +119,7 @@ if sudo test -L /etc/nginx/sites-enabled/default; then
 fi
 trap rollback ERR INT TERM
 
-for file in server.py business.py service.py index.html booking-voices.zip; do
+for file in server.py business.py service.py index.html booking-voices.zip sw.js; do
   sudo install -m 0640 -o root -g dispatch "$PACKAGE_DIR/app/$file" "$TARGET_DIR/app/$file"
 done
 for file in manifest.webmanifest app-icon.svg app-icon-180.png app-icon-192.png app-icon-512.png; do

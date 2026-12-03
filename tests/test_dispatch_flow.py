@@ -111,6 +111,41 @@ class DispatchFlowTests(unittest.TestCase):
             body["team_id"] = self.team_row["id"]
         return body
 
+    def test_phone_push_routing_retry_rebinding_and_logout(self):
+        staff_endpoint = {"endpoint": "https://fcm.googleapis.com/fcm/send/unit-staff"}
+        admin_endpoint = {"endpoint": "https://web.push.apple.com/unit-admin"}
+        staff_sid = server.new_session(self.staff["open_id"])
+        admin_sid = server.new_session(self.admin["open_id"])
+        self.addCleanup(server.drop_session, staff_sid)
+        self.addCleanup(server.drop_session, admin_sid)
+        for sid, device in [(staff_sid, staff_endpoint), (admin_sid, admin_endpoint)]:
+            self.assertEqual(server.device_push_action("subscribe", sid, device)[0], 200)
+            self.assertEqual(server.device_push_action("subscribe", sid, device)[0], 200)
+        self.assertEqual(server.SERVICE.order(self.team, self.order_body()), (200, None))
+        with ThreadPoolExecutor(2) as pool, mock.patch.object(server, "send_push_wakeup", return_value=503) as send:
+            self.assertEqual(server.process_device_alerts(pool), 2)
+            self.assertCountEqual([call.args[0] for call in send.call_args_list],
+                                  [staff_endpoint["endpoint"], admin_endpoint["endpoint"]])
+            self.assertEqual(server.process_device_alerts(pool), 0)
+            conn = server.db()
+            conn.execute("UPDATE device_alerts SET ready=0")
+            conn.commit()
+            conn.close()
+            send.side_effect = lambda url, ttl: 410 if url == admin_endpoint["endpoint"] else 201
+            self.assertEqual(server.process_device_alerts(pool), 2)
+        self.assertEqual(server.device_push_action("next", admin_sid, staff_endpoint)[0], 404)
+        self.assertEqual(server.device_push_action("next", admin_sid, admin_endpoint)[0], 404)
+        _, result = server.device_push_action("next", staff_sid, staff_endpoint)
+        self.assertIn(self.team_row["room"], result["alert"]["body"])
+        self.assertIsNone(server.device_push_action("next", staff_sid, staff_endpoint)[1]["alert"])
+        self.assertEqual(server.device_push_action("test", staff_sid, staff_endpoint)[0], 200)
+        self.assertEqual(server.device_push_action("test", staff_sid, staff_endpoint)[0], 429)
+        server.device_push_action("subscribe", admin_sid, staff_endpoint)
+        self.assertEqual(server.device_push_action("next", staff_sid, staff_endpoint)[0], 404)
+        self.assertIsNone(server.device_push_action("next", admin_sid, staff_endpoint)[1]["alert"])
+        server.drop_session(admin_sid)
+        self.assertEqual(server.device_push_action("next", admin_sid, staff_endpoint)[0], 404)
+
     def test_wechat_binding_and_login_issue_native_sessions(self):
         code, binding = server.create_wechat_bind_code(self.staff)
         self.assertEqual(code, 200)

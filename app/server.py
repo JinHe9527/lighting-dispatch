@@ -32,6 +32,10 @@ import os
 import secrets
 import shutil
 import sqlite3
+import subprocess
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import sys
 import threading
 import time
@@ -168,7 +172,7 @@ COOKIE_SECURE = "; Secure" if BASE_URL.lower().startswith("https://") else ""
 HOST = os.environ.get("DISPATCH_HOST", "0.0.0.0")
 PORT = int(os.environ.get("DISPATCH_PORT", "8848"))
 TEST_MODE = os.environ.get("DISPATCH_TEST_MODE", "").strip().lower() in ("1", "true", "yes", "on")
-SERVER_VERSION = "v1203c"  # 与 index.html 的 APP_VERSION 同步改;前端会校验,不一致提示重启服务
+SERVER_VERSION = "v1203push1"  # 与 index.html 的 APP_VERSION 同步改;前端会校验,不一致提示重启服务
 RELEASE_REVISION = (PROJECT / "RELEASE").read_text(encoding="ascii").strip() \
     if (PROJECT / "RELEASE").is_file() else "development"
 DATA_ROOT = Path(os.environ.get("DISPATCH_DATA_DIR", "").strip()) if os.environ.get("DISPATCH_DATA_DIR", "").strip() \
@@ -265,6 +269,22 @@ CREATE TABLE IF NOT EXISTS sessions(
   sid TEXT PRIMARY KEY, open_id TEXT NOT NULL,
   created_at TEXT, expires_at TEXT
 );
+CREATE TABLE IF NOT EXISTS push_devices(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  sid TEXT NOT NULL REFERENCES sessions(sid) ON DELETE CASCADE,
+  endpoint TEXT NOT NULL UNIQUE
+);
+CREATE INDEX IF NOT EXISTS idx_push_devices_sid ON push_devices(sid);
+CREATE TABLE IF NOT EXISTS device_alerts(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  device_id INTEGER NOT NULL REFERENCES push_devices(id) ON DELETE CASCADE,
+  event_key TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, grp TEXT NOT NULL DEFAULT '',
+  ready INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0,
+  expires INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER)+3600),
+  sent INTEGER NOT NULL DEFAULT 0, read_at INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(device_id,event_key)
+);
+CREATE INDEX IF NOT EXISTS idx_device_alerts_ready ON device_alerts(sent,ready);
 CREATE TABLE IF NOT EXISTS wechat_accounts(
   wx_openid TEXT PRIMARY KEY,
   user_open_id TEXT NOT NULL UNIQUE,
@@ -1679,6 +1699,185 @@ def run_scheduled_jobs():
         if path.is_file():
             path.unlink()
     backup_database()
+
+
+PUSH_WORKER = b""
+PUSH_TTL = 3600
+PUSH_ACCESS = """s.expires_at>? AND COALESCE(u.blocked,0)=0
+                 AND (u.role='admin' OR (u.role='staff' AND u.approved=1 AND (a.grp='' OR a.grp=u.grp)))"""
+PUSH_JOIN = """FROM device_alerts a JOIN push_devices d ON d.id=a.device_id
+               JOIN sessions s ON s.sid=d.sid JOIN users u ON u.open_id=s.open_id"""
+
+
+def push_endpoint(value):
+    if not isinstance(value, str) or len(value) > 4096 or not value.isascii() or any(ord(ch) <= 32 for ch in value):
+        raise ValueError("设备订阅地址无效")
+    url = urllib.parse.urlsplit(value)
+    host = url.hostname or ""
+    supported = (host == "fcm.googleapis.com" or host.endswith(".push.apple.com")
+                 or host.endswith(".push.services.mozilla.com") or host.endswith(".notify.windows.com"))
+    if not supported or url.scheme != "https" or url.netloc != host or url.fragment or len(url.path) < 2:
+        raise ValueError("这个浏览器的推送服务暂不支持，请使用 Safari 主屏幕应用、Chrome、Edge 或 Firefox")
+    return value
+
+
+def push_b64(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def run_openssl(args, data=b""):
+    program = shutil.which("openssl")
+    if not program and os.name == "nt":
+        program = str(Path(os.environ.get("ProgramFiles", "C:/Program Files")) / "Git/usr/bin/openssl.exe")
+    return subprocess.run([program or "openssl", *args], input=data, capture_output=True,
+                          check=True, timeout=8).stdout
+
+
+@lru_cache(maxsize=2)
+def push_key(directory):
+    key = directory / "webpush-vapid.pem"
+    if not key.exists():
+        # Publish only a complete key. Parallel readers and future releases use the same identity.
+        fd, temp = tempfile.mkstemp(dir=directory, prefix=".vapid-")
+        try:
+            with os.fdopen(fd, "wb") as output:
+                output.write(run_openssl(["genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256"]))
+                output.flush()
+                os.fsync(output.fileno())
+            try:
+                os.link(temp, key)
+            except FileExistsError:
+                pass
+        finally:
+            os.unlink(temp)
+    der = run_openssl(["pkey", "-in", str(key), "-pubout", "-outform", "DER"])
+    if len(der) != 91 or der[-65] != 4:
+        raise ValueError("后台通知密钥格式异常")
+    return push_b64(der[-65:])
+
+
+@lru_cache(maxsize=128)
+def vapid_header(directory, origin, contact, hour):
+    claims = {"aud": origin, "exp": (hour + 8) * 3600, "sub": contact}
+    payload = push_b64(b'{"typ":"JWT","alg":"ES256"}') + "." + push_b64(json.dumps(claims).encode())
+    public = push_key(directory)
+    signature = run_openssl(["dgst", "-sha256", "-sign", str(directory / "webpush-vapid.pem")], payload.encode())
+    # OpenSSL returns the two ES256 integers as ASN.1 DER. JOSE uses fixed-width r || s.
+    parts = []
+    pos = 2
+    for _ in range(2):
+        if signature[pos] != 2:
+            raise ValueError("后台通知签名格式异常")
+        length = signature[pos + 1]
+        number = int.from_bytes(signature[pos + 2:pos + 2 + length], "big")
+        parts.append(number.to_bytes(32, "big"))
+        pos += 2 + length
+    return f"vapid t={payload}.{push_b64(b''.join(parts))}, k={public}"
+
+
+class NoPushRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def send_push_wakeup(endpoint, ttl):
+    url = urllib.parse.urlsplit(push_endpoint(endpoint))
+    origin = f"{url.scheme}://{url.netloc}"
+    headers = {"Authorization": vapid_header(DATA_ROOT, origin, BASE_URL, int(time.time() // 3600)),
+               "TTL": str(ttl), "Urgency": "high", "Content-Length": "0"}
+    request = urllib.request.Request(endpoint, data=b"", method="POST", headers=headers)
+    try:
+        with urllib.request.build_opener(NoPushRedirect()).open(request, timeout=6) as response:
+            return response.status
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return exc.code
+
+
+def deliver_device_alert(row):
+    try:
+        code = send_push_wakeup(row["endpoint"], max(1, row["expires"] - int(time.time())))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        code = 503
+    with closing(db()) as conn, conn:
+        if code in (404, 410):
+            conn.execute("DELETE FROM push_devices WHERE id=?", (row["device_id"],))
+        elif 200 <= code < 300:
+            conn.execute("UPDATE device_alerts SET sent=1 WHERE id=?", (row["id"],))
+        elif code == 429 or code >= 500:
+            delay = min(300, 5 * 2 ** min(6, row["attempts"]))
+            conn.execute("UPDATE device_alerts SET ready=? WHERE id=?", (int(time.time()) + delay, row["id"]))
+        else:
+            conn.execute("DELETE FROM device_alerts WHERE id=?", (row["id"],))
+        if not (200 <= code < 300 or code in (404, 410)):
+            logging.warning("设备推送服务返回 %s（提醒 %s）", code, row["id"])
+
+
+def process_device_alerts(pool):
+    now = int(time.time())
+    with closing(db()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM device_alerts WHERE expires<=?", (now,))
+        rows = conn.execute(f"""SELECT a.id,a.device_id,a.expires,a.attempts,d.endpoint {PUSH_JOIN}
+            WHERE {PUSH_ACCESS} AND a.ready<=? AND a.sent=0 AND a.read_at=0 ORDER BY a.id LIMIT 24""",
+                            (now_iso(), now)).fetchall()
+        conn.executemany("UPDATE device_alerts SET attempts=attempts+1,ready=? WHERE id=?",
+                         [(now + 90, row["id"]) for row in rows])
+    list(pool.map(deliver_device_alert, rows))
+    return len(rows)
+
+
+def device_push_loop(stop_event):
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        while not stop_event.is_set():
+            try:
+                if process_device_alerts(pool):
+                    continue
+            except Exception:
+                logging.exception("处理设备推送失败")
+            stop_event.wait(2)
+
+
+def device_push_action(path, sid, body):
+    endpoint = push_endpoint(body.get("endpoint"))
+    now = int(time.time())
+    with closing(db()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        device = conn.execute("SELECT id,sid FROM push_devices WHERE endpoint=?", (endpoint,)).fetchone()
+        if path == "renew":
+            previous = push_endpoint(body.get("previous"))
+            old = conn.execute("SELECT id FROM push_devices WHERE endpoint=? AND sid=?", (previous, sid)).fetchone()
+            if not old or (device and device["id"] != old["id"]):
+                return 409, {"ok": False}
+            conn.execute("UPDATE push_devices SET endpoint=? WHERE id=?", (endpoint, old["id"]))
+        elif path == "subscribe":
+            if device and device["sid"] != sid:
+                conn.execute("DELETE FROM push_devices WHERE id=?", (device["id"],))
+            if not device or device["sid"] != sid:
+                if conn.execute("SELECT count(*) FROM push_devices WHERE sid=?", (sid,)).fetchone()[0] >= 12:
+                    return 429, {"ok": False, "msg": "当前登录设备订阅数量已达上限"}
+                conn.execute("INSERT INTO push_devices(sid,endpoint) VALUES(?,?)", (sid, endpoint))
+        elif path == "unsubscribe":
+            conn.execute("DELETE FROM push_devices WHERE sid=? AND endpoint=?", (sid, endpoint))
+        elif not device or device["sid"] != sid:
+            return 404, {"ok": False, "msg": "本机尚未开启来单通知"}
+        elif path == "test":
+            if conn.execute("SELECT 1 FROM device_alerts WHERE device_id=? AND event_key LIKE 'test:%' AND expires>?",
+                            (device["id"], now + PUSH_TTL - 60)).fetchone():
+                return 429, {"ok": False, "msg": "本机刚发送过测试，请稍后再试"}
+            conn.execute("""INSERT INTO device_alerts(device_id,event_key,title,body,ready)
+                            VALUES(?,?,?,?,?)""", (device["id"], f"test:{now}", "来单通知测试",
+                                                   "8号直播间 · 这是一条本机测试提醒", now + 12))
+        elif path == "next":
+            row = conn.execute(f"""SELECT a.id,a.title,a.body {PUSH_JOIN} WHERE {PUSH_ACCESS}
+                AND d.id=? AND a.attempts>0 AND a.expires>? AND a.read_at=0 ORDER BY a.id LIMIT 1""",
+                               (now_iso(), device["id"], now)).fetchone()
+            if row:
+                conn.execute("UPDATE device_alerts SET read_at=? WHERE id=?", (now, row["id"]))
+            return 200, {"ok": True, "alert": dict(row) if row else None}
+        else:
+            return 404, {"ok": False}
+    return 200, {"ok": True}
 
 
 def background_loop(stop_event):
@@ -3305,6 +3504,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(429, {"ok": False, "msg": "请求太频繁,稍后再试"})
             if path in ("/", "/index.html"):
                 return self._send(200, (ROOT / "index.html").read_bytes(), "text/html")
+            if path == "/sw.js":
+                return self._send(200, PUSH_WORKER or (ROOT / "sw.js").read_bytes(), "text/javascript")
+            if path == "/api/push/config":
+                return self._send(200, {"ok": True, "publicKey": push_key(DATA_ROOT)})
             if path == "/order-alert.wav":
                 query = urllib.parse.urlsplit(self.path).query
                 params = urllib.parse.parse_qs(query, keep_blank_values=True)
@@ -3588,6 +3791,13 @@ class Handler(BaseHTTPRequestHandler):
             # 准入门:待审核或禁用账号不能调用业务接口；管理层只读只能读取 GET 数据。
             if not self._approved(u) and path != "/api/claim-admin":
                 return self._send(403, {"ok": False, "msg": "账号未获授权或已被禁用，请联系管理员"})
+            if path in {"/api/push/subscribe", "/api/push/unsubscribe", "/api/push/next", "/api/push/test", "/api/push/renew"}:
+                if u["role"] not in ("staff", "admin"):
+                    return self._send(403, {"ok": False, "msg": "仅接单人员和管理员可开启来单通知"})
+                if self.headers.get_content_type() != "application/json" or self.headers.get("Sec-Fetch-Site") == "cross-site":
+                    return self._send(403, {"ok": False, "msg": "请从排班页操作"})
+                code, result = device_push_action(path.rsplit("/", 1)[1], self._session_id(), body)
+                return self._send(code, result)
             if path == "/api/wechat/bind-code":
                 code, result = create_wechat_bind_code(u)
                 if code == 200:
@@ -3688,6 +3898,8 @@ def main():
     stop_event = threading.Event()
     worker = threading.Thread(target=background_loop, args=(stop_event,), daemon=True, name="dispatch-background")
     worker.start()
+    if not TEST_MODE:
+        threading.Thread(target=device_push_loop, args=(stop_event,), daemon=True, name="device-push").start()
     print("=" * 52)
     print("灯光派工系统 · 企业级后端")
     print("=" * 52)

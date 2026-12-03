@@ -80,7 +80,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p release/app/vendor release/scripts/deploy release/docs
-          cp app/server.py app/business.py app/service.py app/index.html app/booking-voices.zip release/app/
+          cp app/server.py app/business.py app/service.py app/index.html app/booking-voices.zip app/sw.js release/app/
           cp app/manifest.webmanifest app/app-icon.svg app/app-icon-180.png \
             app/app-icon-192.png app/app-icon-512.png release/app/
           cp app/vendor/lucide.min.js release/app/vendor/

@@ -74,7 +74,18 @@ class DispatchService:
     def _order_dict(row):
         return dict(row) if row else None
 
+    @staticmethod
+    def _queue_device_alert(conn, order, recipient, action):
+        conn.execute(
+            """INSERT OR IGNORE INTO device_alerts(device_id,event_key,title,body,grp)
+               SELECT d.id,?,?,?,? FROM push_devices d JOIN sessions s ON s.sid=d.sid
+               WHERE s.open_id=? AND s.expires_at>?""",
+            (f"{order['id']}:{order['version']}:{action}", action,
+             f"{order['room']} · {order['task_type']}", order["grp"], recipient, business.now_iso()),
+        )
+
     def _queue_assignment(self, conn, order, worker, action):
+        self._queue_device_alert(conn, order, worker["open_id"], action)
         text = (
             f"{action}：{order['grp']} · {order['team']} · {order['room']}间 · "
             f"{order['task_type']} · 到岗 {order['date']} {order['arrive']}\n{self.base_url}"
@@ -98,7 +109,10 @@ class DispatchService:
         )
 
     def _queue_open_order(self, conn, order):
+        for admin in conn.execute("SELECT open_id FROM users WHERE role='admin' AND COALESCE(blocked,0)=0"):
+            self._queue_device_alert(conn, order, admin["open_id"], "有新的待派工")
         for worker in business.eligible_workers(conn, order):
+            self._queue_device_alert(conn, order, worker["open_id"], "有新的待派工")
             business.queue_notification(
                 conn,
                 worker["open_id"],
@@ -408,6 +422,7 @@ class DispatchService:
                         f"order:{order_id}:duration-review",
                         urgent=True,
                     )
+                    self._queue_device_alert(conn, order, reviewer["open_id"], review_label + "待审核")
                 conn.commit()
                 return 200, None
 
