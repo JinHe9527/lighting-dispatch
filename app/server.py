@@ -172,7 +172,7 @@ COOKIE_SECURE = "; Secure" if BASE_URL.lower().startswith("https://") else ""
 HOST = os.environ.get("DISPATCH_HOST", "0.0.0.0")
 PORT = int(os.environ.get("DISPATCH_PORT", "8848"))
 TEST_MODE = os.environ.get("DISPATCH_TEST_MODE", "").strip().lower() in ("1", "true", "yes", "on")
-SERVER_VERSION = "v1203push1"  # 与 index.html 的 APP_VERSION 同步改;前端会校验,不一致提示重启服务
+SERVER_VERSION = "v1203d"  # 与 index.html 的 APP_VERSION 同步改;前端会校验,不一致提示重启服务
 RELEASE_REVISION = (PROJECT / "RELEASE").read_text(encoding="ascii").strip() \
     if (PROJECT / "RELEASE").is_file() else "development"
 DATA_ROOT = Path(os.environ.get("DISPATCH_DATA_DIR", "").strip()) if os.environ.get("DISPATCH_DATA_DIR", "").strip() \
@@ -1999,7 +1999,7 @@ def api_state(user):
     approved = bool(not user.get("blocked", 0) and (user.get("approved", 0) or user["role"] == "admin"))
     me = {k: user.get(k) for k in (
         "open_id", "name", "avatar", "role", "shift", "status", "task", "grp", "lead", "team_id",
-        "blocked", "read_only", "dispatch_enabled"
+        "blocked", "read_only", "dispatch_enabled", "intern"
     )}
     me["fs_name"] = me["name"]
     me["name"] = amap.get(user["open_id"], me["name"])
@@ -2418,8 +2418,6 @@ def api_stats(user, params):
     rng = params.get("range") or "30d"
     person = (params.get("person") or "").strip()
     grp = (params.get("group") or "").strip()
-    if user["role"] == "staff":
-        grp = (user.get("grp") or "").strip()
     now = biz_now()  # 统计区间按排班日,凌晨不换天
     if rng == "7d":
         frm = (now - timedelta(days=6)).strftime("%Y-%m-%d")
@@ -2430,137 +2428,126 @@ def api_stats(user, params):
     else:
         rng, frm = "30d", (now - timedelta(days=29)).strftime("%Y-%m-%d")
     to = now.strftime("%Y-%m-%d")
-    conn = db()
-    amap = alias_map(conn)
-    if person:
-        if user["role"] == "team":
-            conn.close()
-            return 403, "团队账号不能查看个人工作明细"
-        if user["role"] == "staff" and not user.get("lead") and person != user["open_id"]:
-            conn.close()
-            return 403, "只能查看自己的工作明细"
-        if user["role"] == "staff" and user.get("lead"):
-            target = conn.execute("SELECT grp FROM users WHERE open_id=?", (person,)).fetchone()
-            if not target or target["grp"] != (user.get("grp") or ""):
-                conn.close()
-                return 403, "组长只能查看本组人员明细"
-        prow = conn.execute("SELECT name,COALESCE(alias,'') alias FROM users WHERE open_id=?", (person,)).fetchone()
-        where = "s.worker_id=? AND o.date>=? AND o.date<=?"
-        args = [person, frm, to]
-        if user["role"] == "staff":
-            where += " AND o.grp=?"
-            args.append(user.get("grp") or "")
-        rows = [dict(r) for r in conn.execute(
-            """SELECT o.id,o.date,o.team,o.room,o.task_type,o.minutes,o.arrive,o.status,o.note,
-                      o.media,o.media_kind,o.media2,o.media2_kind,s.started_at,s.ended_at done_at,
-                      s.end_reason
-               FROM work_sessions s JOIN orders o ON o.id=s.order_id WHERE """ + where +
-            " ORDER BY o.date DESC,s.started_at DESC", args)]
-        conn.close()
-        for r in rows:
-            r["used"] = used_minutes(r.get("started_at"), r.get("done_at"))
-        return 200, {"range": rng, "from": frm, "to": to, "person": person,
-                     "name": dn(prow) if prow else person, "orders": rows}
-    where = "date>=? AND date<=?"
+    personal = user["role"] == "staff" and not user.get("lead")
+    if person and (user["role"] == "team" or (personal and person != user["open_id"])):
+        return 403, "无权查看该人员明细"
+    worker = person or (user["open_id"] if personal else "")
+    if personal:
+        grp = ""  # 自己的历史工单按实际归属计入，包含调组前的记录。
+    elif user["role"] == "staff":
+        grp = user_scope(user)
+
+    where = ["o.date BETWEEN ? AND ?"]
     args = [frm, to]
-    if user["role"] == "team":
-        where += " AND team_id=?"
-        args.append(business.bound_team_id(user) or -1)
-    elif user["role"] == "staff" and not user.get("lead"):
-        where += " AND (assignee_id=? OR id IN (SELECT order_id FROM work_sessions WHERE worker_id=?))"
-        args.extend((user["open_id"], user["open_id"]))
     if grp:
-        where += " AND grp=?"
+        where.append("o.grp=?")
         args.append(grp)
-    rows = [dict(r) for r in conn.execute(
-        """SELECT id,date,task_type,minutes,status,assignee_id,assignee_name,started_at,done_at
-           FROM orders WHERE """ + where, args)]
-    order_ids = [row["id"] for row in rows]
-    sessions = []
-    if order_ids:
-        marks = ",".join("?" for _ in order_ids)
-        personal = user["role"] == "staff" and not user.get("lead")
-        worker_clause = " AND s.worker_id=?" if personal else ""
-        session_args = [*order_ids, user["open_id"]] if personal else order_ids
-        sessions = [dict(r) for r in conn.execute(
-            f"""SELECT s.order_id,s.worker_id,s.started_at,s.ended_at,s.end_reason,
-                       o.date,o.task_type,o.status
-                FROM work_sessions s JOIN orders o ON o.id=s.order_id
-                WHERE s.order_id IN ({marks}){worker_clause} ORDER BY s.id""", session_args)]
-    conn.close()
-    summary = {"orders": len(rows), "pending": 0, "assigned": 0, "in_progress": 0,
-               "completion_review": 0, "completed": 0, "cancelled": 0, "abnormal": 0, "minutes": 0,
-               "days": len({r["date"] for r in rows}), "people": 0,
-               "usedSum": 0.0, "timed": 0}
-    by_person, by_type, by_day, people = {}, {}, {}, set()
-    order_actual = {}
-    for r in rows:
-        st, mins = r["status"], (r["minutes"] or 0)
-        summary["minutes"] += mins
-        if st in business.ORDER_STATUS:
-            summary[st] += 1
-        t = by_type.setdefault(r["task_type"],
-                               {"task_type": r["task_type"], "orders": 0, "minutes": 0,
-                                "usedSum": 0.0, "timed": 0})
-        t["orders"] += 1
-        t["minutes"] += mins
-        d = by_day.setdefault(r["date"], {"date": r["date"], "orders": 0, "completed": 0})
-        d["orders"] += 1
-        if st == "completed":
-            d["completed"] += 1
-    person_orders = {}
-    person_completed = {}
-    for session in sessions:
-        worker_id = session["worker_id"]
-        people.add(worker_id)
-        p = by_person.setdefault(
-            worker_id,
-            {"open_id": worker_id, "name": amap.get(worker_id) or worker_id,
-             "orders": 0, "completed": 0, "minutes": 0.0, "types": {}, "lastDate": ""},
-        )
-        person_orders.setdefault(worker_id, set()).add(session["order_id"])
-        if session["status"] == "completed":
-            person_completed.setdefault(worker_id, set()).add(session["order_id"])
-        p["types"][session["task_type"]] = p["types"].get(session["task_type"], 0) + 1
-        p["lastDate"] = max(p["lastDate"], session["date"])
-        used = used_minutes(session["started_at"], session["ended_at"])
-        if used is not None:
-            p["minutes"] += used
-            order_actual[session["order_id"]] = order_actual.get(session["order_id"], 0.0) + used
-    for worker_id, p in by_person.items():
-        p["orders"] = len(person_orders.get(worker_id, set()))
-        p["completed"] = len(person_completed.get(worker_id, set()))
-    for order in rows:
-        used = order_actual.get(order["id"])
-        if used is None:
-            continue
+    if user["role"] == "team":
+        where.append("o.team_id=?")
+        args.append(business.bound_team_id(user) or -1)
+    if worker:
+        where.append("(o.assignee_id=? OR EXISTS (SELECT 1 FROM work_sessions w WHERE w.order_id=o.id AND w.worker_id=?))")
+        args.extend([worker, worker])
+    scope = " FROM orders o WHERE " + " AND ".join(where)
+    conn = db()
+    try:
+        conn.execute("BEGIN")
+        names = alias_map(conn)
+        rows = [dict(r) for r in conn.execute(
+            """SELECT o.id,o.date,o.team,o.room,o.task_type,o.minutes,o.arrive,o.status,o.assignee_id,
+                      o.note,o.media,o.media_kind,o.media2,o.media2_kind,
+                      (COALESCE(o.accepted_at,'')<>'' OR EXISTS (SELECT 1 FROM order_events e WHERE e.order_id=o.id
+                              AND (e.from_status IN ('assigned','in_progress','completion_review','completed')
+                                OR e.to_status IN ('assigned','in_progress','completion_review','completed')))) was_assigned"""
+            + scope + " ORDER BY o.date DESC,o.arrive DESC,o.id DESC", args)]
+        if person and not rows and user["role"] == "staff" and user.get("lead"):
+            member = conn.execute("SELECT 1 FROM users WHERE open_id=? AND grp=?", (person, grp)).fetchone()
+            if not member:
+                return 403, "组长只能查看本组工单明细"
+        segments = {}
+        session_sql = ("SELECT order_id,worker_id,started_at,ended_at,end_reason FROM work_sessions "
+                       "WHERE order_id IN (SELECT o.id" + scope + ")")
+        session_args = list(args)
+        if worker:
+            session_sql += " AND worker_id=?"
+            session_args.append(worker)
+        for record in conn.execute(session_sql + " ORDER BY started_at,id", session_args):
+            item = dict(record)
+            item["used"] = used_minutes(item["started_at"], item["ended_at"])
+            segments.setdefault(item["order_id"], []).append(item)
+    finally:
+        conn.close()
+
+    summary = dict.fromkeys(business.ORDER_STATUS, 0)
+    summary.update(orders=0, accepted=0, minutes=0, usedSum=0, timed=0)
+    people, types, days = {}, {}, {}
+    actual_workers = set()
+    completed_minutes = 0.0
+    for row in rows:
+        status = row["status"]
+        parts = segments.get(row["id"], [])
+        owner = row["assignee_id"]
+        accepted = bool(parts or row["was_assigned"] or owner or status in ("assigned","in_progress","completion_review","completed"))
+        completed = status == "completed" and (not worker or owner == worker)
+        plan = row["minutes"] or 0
+        timed_parts = [part["used"] for part in parts if part["used"] is not None]
+        used = round(sum(timed_parts), 1)
+        measured = completed and bool(timed_parts) and len(timed_parts) == len(parts)
+        by_type = types.setdefault(row["task_type"], dict(task_type=row["task_type"], orders=0, accepted=0,
+            completed=0, minutes=0, planned=0, plannedCount=0, timed=0, completedMinutes=0))
+        by_day = days.setdefault(row["date"], dict(date=row["date"], orders=0, accepted=0, completed=0))
+        for counter in (summary, by_day, by_type):
+            counter["orders"] += 1
+            counter["accepted"] += int(accepted)
+            counter["completed"] += int(completed)
+        if status != "completed" and status in business.ORDER_STATUS:
+            summary[status] += 1
+        if status != "cancelled":
+            summary["minutes"] += plan
+            by_type["planned"] += plan
+            by_type["plannedCount"] += 1
         summary["usedSum"] += used
-        summary["timed"] += 1
-        t = by_type[order["task_type"]]
-        t["usedSum"] += used
-        t["timed"] += 1
-    summary["people"] = len(people)
-    summary["avgUsed"] = round(summary["usedSum"] / summary["timed"], 1) if summary["timed"] else None
-    bp = []
-    if user["role"] != "team":
-        for p in by_person.values():
-            top = max(p["types"].items(), key=lambda kv: kv[1])[0] if p["types"] else ""
-            bp.append({"open_id": p["open_id"], "name": p["name"], "orders": p["orders"],
-                       "completed": p["completed"], "minutes": p["minutes"], "topType": top,
-                       "lastDate": p["lastDate"]})
-    else:
-        summary["people"] = 0
-    bp.sort(key=lambda x: x["orders"], reverse=True)
-    bt = []
-    for t in by_type.values():
-        bt.append({"task_type": t["task_type"], "orders": t["orders"], "minutes": t["usedSum"],
-                   "timed": t["timed"],
-                   "avgUsed": round(t["usedSum"] / t["timed"], 1) if t["timed"] else None,
-                   "plannedAvg": round(t["minutes"] / t["orders"]) if t["orders"] else None})
-    bt.sort(key=lambda x: x["orders"], reverse=True)
-    return 200, {"range": rng, "from": frm, "to": to, "summary": summary, "byPerson": bp,
-                 "byType": bt,
-                 "byDay": sorted(by_day.values(), key=lambda x: x["date"])}
+        by_type["minutes"] += used
+        if measured:
+            completed_minutes += used
+            summary["timed"] += 1
+            by_type["completedMinutes"] += used
+            by_type["timed"] += 1
+        worked = {}
+        for part in parts:
+            who = part["worker_id"]
+            actual_workers.add(who)
+            worked[who] = worked.get(who, 0) + (part["used"] or 0)
+        if owner and accepted and (not worker or owner == worker):
+            worked.setdefault(owner, 0)
+        for who, minutes in worked.items():
+            entry = people.setdefault(who, dict(open_id=who, name=names.get(who) or who,
+                orders=0, completed=0, minutes=0, types={}, lastDate=row["date"]))
+            entry["orders"] += 1
+            entry["completed"] += int(status == "completed" and who == owner)
+            entry["minutes"] += minutes
+            counts = entry["types"]
+            counts[row["task_type"]] = counts.get(row["task_type"], 0) + 1
+        if person:
+            row.update(segments=parts, used=used if timed_parts else None, completedCredit=bool(completed))
+            row.pop("was_assigned")
+    summary.update(days=len(days), people=len(actual_workers), usedSum=round(summary["usedSum"],1),
+                   avgUsed=round(completed_minutes/summary["timed"],1) if summary["timed"] else None)
+    base = {"range": rng, "group": grp, "from": frm, "to": to, "summary": summary}
+    if person:
+        return 200, dict(base, person=person, name=names.get(person) or person, orders=rows)
+    for entry in people.values():
+        counts = entry.pop("types")
+        entry["topType"] = max(counts, key=counts.get)
+        entry["minutes"] = round(entry["minutes"],1)
+    for item in types.values():
+        actual, planned, count = item.pop("completedMinutes"), item.pop("planned"), item.pop("plannedCount")
+        item["avgUsed"] = round(actual/item["timed"],1) if item["timed"] else None
+        item["plannedAvg"] = round(planned/count) if count else None
+        item["minutes"] = round(item["minutes"],1)
+    return 200, dict(base, byPerson=[] if user["role"] == "team" else sorted(people.values(),key=lambda p:(-p["orders"],p["name"])),
+                     byType=sorted(types.values(),key=lambda t:(-t["orders"],t["task_type"])),
+                     byDay=sorted(days.values(),key=lambda d:d["date"]))
 
 
 SAVE_WHITELIST = {

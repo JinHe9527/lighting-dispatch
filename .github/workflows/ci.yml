@@ -75,6 +75,7 @@ jobs:
             sleep 1
           done
           pnpm test:ui
+          python3 tests/stats_browser.py
 
       - name: Build Linux release archive
         shell: bash

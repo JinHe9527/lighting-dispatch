@@ -152,18 +152,17 @@ class DispatchService:
             args.append(ignore_session_id)
         return conn.execute(sql + " ORDER BY started_at LIMIT 1", args).fetchone()
 
-    def _queue_time_review(self, conn, order, review_id, label):
-        managers = conn.execute(
-            "SELECT open_id FROM users WHERE role='admin' OR (role='staff' AND lead=1 AND grp=?)",
-            (order["grp"],),
+    @staticmethod
+    def _time_reviewers(conn, group, requester_id, worker_id):
+        return conn.execute(
+            """SELECT open_id FROM users WHERE COALESCE(blocked,0)=0 AND COALESCE(read_only,0)=0
+               AND (role='admin' OR (role='staff' AND approved=1 AND lead=1 AND grp=?))
+               AND open_id NOT IN (?,?)""", (group, requester_id, worker_id or "")
         ).fetchall()
-        review = conn.execute(
-            "SELECT requested_by,worker_id FROM time_reviews WHERE id=?", (review_id,)
-        ).fetchone()
-        excluded = {review["requested_by"], review["worker_id"]} if review else set()
-        for manager in managers:
-            if manager["open_id"] in excluded:
-                continue
+
+    def _queue_time_review(self, conn, order, review_id, label):
+        review = conn.execute("SELECT requested_by,worker_id FROM time_reviews WHERE id=?", (review_id,)).fetchone()
+        for manager in self._time_reviewers(conn, order["grp"], review["requested_by"], review["worker_id"]):
             business.queue_notification(
                 conn,
                 manager["open_id"],
@@ -173,6 +172,8 @@ class DispatchService:
             )
 
     def _create_time_review(self, conn, order, user, kind, proposed_at, note="", reason="", original_at=""):
+        if not self._time_reviewers(conn, order["grp"], user["open_id"], order["assignee_id"]):
+            return None
         cursor = conn.execute(
             """INSERT INTO time_reviews(
                  order_id,worker_id,kind,proposed_at,original_at,note,reason,status,
@@ -684,6 +685,8 @@ class DispatchService:
             review_id = self._create_time_review(
                 conn, order, user, "retro_start", proposed, reason=reason
             )
+            if review_id is None:
+                return 409, "当前没有可独立审核的本组组长或管理员，请先配置审核人"
             business.add_event(
                 conn, order_id, "补报开始待核实", user, "assigned", "assigned",
                 f"申报 {business.format_dt(proposed)} · {reason}",
@@ -730,6 +733,8 @@ class DispatchService:
                     conn, order, user, kind, proposed, note=note,
                     reason=reason,
                 )
+                if review_id is None:
+                    return 409, "当前没有可独立审核的本组组长或管理员，请先配置审核人"
                 conn.execute(
                     "UPDATE orders SET status='completion_review',version=version+1 WHERE id=? AND status='in_progress'",
                     (order_id,),
@@ -796,6 +801,8 @@ class DispatchService:
                 conn, order, user, "team_dispute", proposed, note=order["done_note"],
                 reason=reason, original_at=order["done_at"],
             )
+            if review_id is None:
+                return 409, "当前没有可独立审核的本组组长或管理员，请先配置审核人"
             business.add_event(
                 conn, order_id, "团队提出结束异议", user, "completed", "completed", reason
             )

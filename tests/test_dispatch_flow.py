@@ -1617,6 +1617,29 @@ class DispatchFlowTests(unittest.TestCase):
             409,
         )
 
+    def test_time_review_requires_an_independent_writable_reviewer(self):
+        order = self.create_running_order()
+        conn = server.db()
+        conn.execute("UPDATE users SET lead=1 WHERE open_id=?", (self.staff["open_id"],))
+        conn.execute("UPDATE users SET read_only=1 WHERE role='admin'")
+        conn.execute("UPDATE users SET blocked=1 WHERE open_id=?", (self.lead["open_id"],))
+        conn.commit()
+        conn.close()
+        worker = self.user(self.staff["open_id"])
+        request = {"order_id": order["id"], "note": "任务完成", "reason": "提前收工"}
+        code, message = server.SERVICE.complete(worker, request)
+        self.assertEqual(code, 409)
+        self.assertIn("独立审核", message)
+        self.assertEqual(self.latest_order()["status"], "in_progress")
+        conn = server.db()
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM time_reviews").fetchone()[0], 0)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM work_sessions WHERE ended_at=''").fetchone()[0], 1)
+        conn.execute("UPDATE users SET blocked=0 WHERE open_id=?", (self.lead["open_id"],))
+        conn.commit()
+        conn.close()
+        self.assertEqual(server.SERVICE.complete(worker, request)[0], 200)
+        self.assertEqual(self.latest_order()["status"], "completion_review")
+
     def test_rejected_early_end_returns_to_running(self):
         order = self.create_running_order()
         self.assertEqual(

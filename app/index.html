@@ -719,6 +719,10 @@ button.stat-prow{width:100%;border-right:0;border-bottom:0;border-left:0;backgro
 .detail-date{font-size:11px;font-weight:600;color:var(--muted);margin-bottom:4px}
 .detail-order{display:flex;align-items:center;gap:10px;padding:6px 0;border-top:1px solid var(--line-soft);font-size:12px;flex-wrap:wrap}
 .detail-order .mono{color:var(--muted);flex:0 0 auto}
+.daily-counts summary{cursor:pointer;font-weight:600;padding:6px 0}
+.daily-counts table{width:100%;font-variant-numeric:tabular-nums}
+.daily-counts td,.daily-counts th{text-align:right;padding:3px}
+.daily-counts td:first-child,.daily-counts th:first-child{text-align:left}
 .type-row{display:grid;grid-template-columns:minmax(64px,auto) minmax(0,1fr) auto;gap:12px;align-items:center;padding:8px 0}
 .type-name{font-size:12px;font-weight:500}
 .type-bar{height:8px;background:var(--fill);border-radius:4px;overflow:hidden}
@@ -1255,7 +1259,9 @@ button.dp:hover{border-color:var(--line)}
   .metric-row{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;overflow:visible;margin-bottom:12px}
   .metric{min-width:0;min-height:64px;padding:9px 11px;border-radius:14px}
   .metric strong{font-size:20px}
-  .metric span{font-size:12px;white-space:nowrap}
+  .metric span{font-size:12px;white-space:normal;line-height:1.3}
+  .type-row{grid-template-columns:minmax(0,1fr) minmax(40px,1fr);gap:3px 8px}
+  .type-num{grid-column:1/-1;white-space:normal;line-height:1.5}
   /* 统计:按人员表 → 卡片 */
   .stat-prow.head{display:none}
   .stat-prow{display:block;padding:14px 16px}
@@ -1711,19 +1717,19 @@ const NAV={
   team:[{id:"request",label:"提交需求",icon:"square-pen"},{id:"orders",label:"我的工单",icon:"clipboard-list"},{id:"stats",label:"团队统计",icon:"bar-chart-3"}]
 };
 function navKey(){return (me&&me.role==="staff"&&me.lead)?"lead":(me?me.role:"team")}
-function navFor(k){const base=(NAV[k]||NAV.team).filter(item=>!(k==="admin"&&item.id==="work"&&Number(me?.read_only)));if(k!=="team"&&k!=="staff")return base;const v=String(ruleV("nav_"+k,"")||"");if(!v)return base;const set=new Set(v.split(","));const f=base.filter(i=>set.has(i.id));return f.length?f:base}
+function navFor(k){const base=(NAV[k]||NAV.team).filter(item=>!(k==="admin"&&item.id==="work"&&Number(me?.read_only))&&!(k==="staff"&&Number(me?.intern)&&["request","open"].includes(item.id)));if(k!=="team"&&k!=="staff")return base;const v=String(ruleV("nav_"+k,"")||"");if(!v)return base;const set=new Set(v.split(","));const f=base.filter(i=>set.has(i.id));return f.length?f:base}
 function mobileNavFor(items,key){
   const primaryIds=key==="admin"?["overview","dispatch","crew"]:key==="lead"?["overview","dispatch","work"]:key==="staff"?["work","request","open"]:items.map(item=>item.id);
   const primary=primaryIds.map(id=>items.find(item=>item.id===id)).filter(Boolean);
   const secondary=items.filter(item=>!item.parent&&!primaryIds.includes(item.id));
   return secondary.length?[...primary,{id:"more",label:"更多",icon:"menu",secondary}]:primary;
 }
-const APP_VERSION="v1203push1";
+const APP_VERSION="v1203d";
 const WECHAT_CLIENT=new URL(location.href).searchParams.get("client")==="wechat"||/miniProgram/i.test(navigator.userAgent);
 const ruleV=(k,d)=>{const r=(typeof state!=="undefined"&&state&&state.rules)||{};return r[k]==null?d:r[k]};
 const isSongProgrammingTask=task=>{const text=String(task||"");return text.includes("编歌")||text.includes("编新歌")};
 let state=null,me=null,page="",testMode=false,configured=true,srvVer="",auditCat="all",auditRows=null,auditError="",auditLoading=false,timer=null,lastOrders=null,reqWhen="now",reqDate=null,reqAt=null,reqEnd=null,reqMinutes=null,reqGroup=null,reqTeam=null,reqTask=null,requestDirty=false,boardGrp="",cfgGrp=null,cfgSec="直播团队",crewSection="roster",crewQuery="",dispatchQuery="";
-let statsData=null,statsRange="30d",statsPerson=null,statsPersonData=null,statsLoading=false,statsPersonLoading=false,statsError="",statsPersonError="",statsGroup="";
+let statsData=null,statsRange="30d",statsPerson=null,statsPersonData=null,statsError="",statsPersonError="",statsGroup="";
 let mobileDayAnchor="";
 let schedView="day",schedDate=null,schedData=null,schedDataKey="",schedLoading=false,schedError="";
 let connectionOnline=true;
@@ -1997,7 +2003,7 @@ function applyViewStateFromUrl(pageId){
     const allowedGroups=curGroups().map(item=>item.name);
     const nextRange=STATS_RANGES.includes(range)?range:"30d";
     const nextGroup=statsGroupParam===""||allowedGroups.includes(statsGroupParam)?statsGroupParam:"";
-    const allowedPeople=[...(state.staff||[]),...(state.users||[])].some(item=>item.open_id===person);
+    const allowedPeople=Boolean(person)&&me.role!=="team"&&(me.role==="admin"||me.lead||person===me.open_id);
     if(statsRange!==nextRange||statsGroup!==nextGroup||statsPerson!==(allowedPeople?person:null)){
       statsData=null;
       statsPersonData=null
@@ -2005,7 +2011,7 @@ function applyViewStateFromUrl(pageId){
     statsRange=nextRange;
     statsGroup=nextGroup;
     statsPerson=allowedPeople?person:null;
-    if(statsPerson&&(!statsPersonData||statsPersonData.person!==statsPerson))queueMicrotask(()=>loadStatsPerson(statsPerson))
+    // The visible summary row loads its scoped detail after the summary arrives.
   }
   if(pageId==="settings"){
     const section=params.get("section"),settingsGroup=params.get("group")||"";
@@ -2258,7 +2264,7 @@ dg.addEventListener("pointerup",finish);
 dg.addEventListener("pointercancel",()=>{st=null;clearSel()});
 }
 function moveNowLine(){const dg=document.querySelector('.dg[data-today="1"]');if(!dg)return;const nzf=m=>m<300?m+1440:m;const nowN=nzf(nowMinutes());let target=null;dg.querySelectorAll(".dg-row[data-h]").forEach(r=>{const h=Number(r.dataset.h);const past=h+60<=nowN;const cur=nowN>=h&&nowN<h+60;r.classList.toggle("pastrow",past);r.classList.toggle("now",cur);if(cur)target=r;});let line=dg.querySelector(".dg-nowline");if(!target){if(line)line.remove();return}if(!line){line=document.createElement("div");line.className="dg-nowline";}if(line.parentElement!==target)target.appendChild(line);const h=Number(target.dataset.h);line.style.top=(((nowN-h)/60)*100)+"%";const td=todayStr();dg.querySelectorAll(".dg-tailbtn").forEach(b=>{const pr=(b.dataset.book||"").split("|");if(pr[1]!==td)return;const tm=toMinutes(pr[2]);if(tm==null)return;if(nzf(tm)>=nowN)return;const row=b.closest(".dg-row");const rh=row?Number(row.dataset.h):null;if(rh!=null&&nowN>=rh+60){b.remove();return}const mm=nowN%1440;const tl=String(Math.floor(mm/60)).padStart(2,"0")+":"+String(mm%60).padStart(2,"0");b.dataset.book=pr[0]+"|"+pr[1]+"|"+tl;b.textContent="＋"+tl;});}
-function updateTimers(){moveNowLine();document.querySelectorAll(".tmr[data-since]").forEach(el=>{const t=tsToMs(el.dataset.since);if(isNaN(t))return;const secs=(Date.now()-t)/1000;el.textContent=fmtDur(secs);const plan=Number(el.dataset.plan||0);const p=el.closest(".prog");if(p&&plan>0)p.classList.toggle("overrun",secs/60>plan)})}
+function updateTimers(){moveNowLine();document.querySelectorAll("[data-start-at]").forEach(button=>{if(Date.now()>=Number(button.dataset.startAt)){delete button.dataset.startAt;button.disabled=false;button.querySelector("span:last-child").textContent="开始任务"}});document.querySelectorAll(".tmr[data-since]").forEach(el=>{const t=tsToMs(el.dataset.since);if(isNaN(t))return;const secs=(Date.now()-t)/1000;el.textContent=fmtDur(secs);const plan=Number(el.dataset.plan||0);const p=el.closest(".prog");if(p&&plan>0)p.classList.toggle("overrun",secs/60>plan)})}
 // ── 新单提醒:提示音 + 震动 + 桌面通知(偏好存本设备)──
 const ALERT_KEYS={sound:"dispatch_alert_sound",vibrate:"dispatch_alert_vibrate",notify:"dispatch_alert_notify"};
 function alertPref(k){const v=localStorage.getItem(ALERT_KEYS[k]);return v===null?(k!=="notify"):(v==="1")}
@@ -2645,6 +2651,7 @@ async function load(silent=false){
       if([...document.querySelectorAll('input[id^="new"]')].some(input=>input.value.trim()))return;
       if(stateFingerprint===window.__stateFp)return
     }
+    if(window.__stateFp!==stateFingerprint)invalidateStats();
     window.__stateFp=stateFingerprint;
     renderApp()
   }catch(error){
@@ -2833,7 +2840,7 @@ async function showDetail(el){
   const canTransfer=(me.role==="staff"||me.dispatch_enabled)&&o.time_review?.status!=="pending"&&o.assignee_id===me.open_id&&["assigned","in_progress"].includes(o.status)&&!(o.transfer&&["awaiting_lead","open"].includes(o.transfer.status));
   const transfer=o.transfer||null;
   const canApprove=transfer&&transfer.status==="awaiting_lead"&&canManage&&![transfer.requester_id,transfer.target_id].includes(me.open_id);
-  const canAccept=transfer&&transfer.status==="open"&&(me.role==="staff"||me.dispatch_enabled)&&o.grp===me.grp&&transfer.requester_id!==me.open_id&&(!transfer.target_id||transfer.target_id===me.open_id);
+  const canAccept=!Number(me.intern)&&transfer&&transfer.status==="open"&&(me.role==="staff"||me.dispatch_enabled)&&o.grp===me.grp&&transfer.requester_id!==me.open_id&&(!transfer.target_id||transfer.target_id===me.open_id);
   const canWithdraw=transfer&&["awaiting_lead","open"].includes(transfer.status)&&transfer.requester_id===me.open_id;
   const canDispute=me.role==="team"&&o.status==="completed"&&(!o.time_review||o.time_review.status!=="pending");
   const pendingReview=canManage&&o.time_review&&o.time_review.status==="pending"&&![o.time_review.requested_by,o.time_review.worker_id].includes(me.open_id)?o.time_review:null;
@@ -2867,8 +2874,19 @@ async function showDetail(el){
   const withdraw=node.querySelector("#dmWithdrawBtn");if(withdraw)withdraw.onclick=()=>runButtonAction(withdraw,"处理中…",async()=>{await apiPost("transfer-withdraw",{transfer_id:transfer.id});showToast("转包已撤回");close();load()});
   const dispute=node.querySelector("#dmDisputeBtn");if(dispute)dispute.onclick=()=>{close();disputeCompletion(oid)};
 }
+function workStartButton(order){
+  const busy=state.orders.some(o=>o.id!==order.id&&o.assignee_id===me.open_id&&["in_progress","completion_review"].includes(o.status));
+  const transfer=["awaiting_lead","open"].includes(order.transfer?.status);
+  const start=order.scheduled_start&&order.scheduled_end?tsToMs(order.scheduled_start):bookingTime(order.date,order.arrive);
+  const earliest=start-Math.min(120,Math.max(0,Number(ruleV("start_early_min","30"))))*60000;
+  const early=Date.now()<earliest;
+  const label=transfer?"转包待处理":busy?"先结束当前单":early?new Date(earliest).toLocaleTimeString("zh-CN",{hour:"2-digit",minute:"2-digit"})+" 可开工":"开始任务";
+  return `<button class="text-btn amber" data-start="${order.id}" ${early&&!busy&&!transfer?`data-start-at="${earliest}"`:""} ${early||busy||transfer?"disabled":""}>${icon("play",true)}<span>${label}</span></button>`
+}
 function orderActions(order,mode){
-  let actions="";const pendingStart=order.time_review&&order.time_review.status==="pending"&&order.time_review.kind==="retro_start";if(mode==="staff"&&order.status==="pending"&&order.duration_review!=="pending"){actions=`<button class="text-btn amber" data-take="${order.id}">${icon("hand",true)}接单</button>`;}else if(mode==="staff"&&order.duration_review==="pending"){actions=`<span class="tag s-review"><span class="status-dot"></span>等待审核</span>`;}else if(mode==="mine"&&order.status==="assigned"){actions=pendingStart?`<span class="tag s-review"><span class="status-dot"></span>补报待核实</span>`:`<button class="text-btn" data-transfer="${order.id}">${icon("repeat-2",true)}转包</button><button class="text-btn" data-report-start="${order.id}">${icon("history",true)}补报</button><button class="text-btn amber" data-start="${order.id}">${icon("play",true)}开始任务</button>`;}else if(mode==="mine"&&order.status==="in_progress"){actions=`<button class="text-btn" data-transfer="${order.id}">${icon("repeat-2",true)}转包</button><button class="text-btn amber" data-complete="${order.id}">${icon("check",true)}完工</button>`;}else if(mode==="mine"&&order.status==="completion_review"){actions=`<span class="tag s-review"><span class="status-dot"></span>等待时间核实</span>`;}
+  if(mode==="mine"&&order.status==="assigned"&&["awaiting_lead","open"].includes(order.transfer?.status))return workStartButton(order);
+  if(mode==="mine"&&order.duration_review==="pending")return '<span class="tag s-review">等待审核</span>';
+  let actions="";const pendingStart=order.time_review&&order.time_review.status==="pending"&&order.time_review.kind==="retro_start";if(mode==="staff"&&order.status==="pending"&&order.duration_review!=="pending"){actions=`<button class="text-btn amber" data-take="${order.id}">${icon("hand",true)}接单</button>`;}else if(mode==="staff"&&order.duration_review==="pending"){actions=`<span class="tag s-review"><span class="status-dot"></span>等待审核</span>`;}else if(mode==="mine"&&order.status==="assigned"){actions=pendingStart?`<span class="tag s-review"><span class="status-dot"></span>补报待核实</span>`:`<button class="text-btn" data-transfer="${order.id}">${icon("repeat-2",true)}转包</button><button class="text-btn" data-report-start="${order.id}">${icon("history",true)}补报</button>${workStartButton(order)}`;}else if(mode==="mine"&&order.status==="in_progress"){actions=`<button class="text-btn" data-transfer="${order.id}">${icon("repeat-2",true)}转包</button><button class="text-btn amber" data-complete="${order.id}">${icon("check",true)}完工</button>`;}else if(mode==="mine"&&order.status==="completion_review"){actions=`<span class="tag s-review"><span class="status-dot"></span>等待时间核实</span>`;}
   return actions
 }
 function orderRow(order,mode="view"){
@@ -3437,51 +3455,128 @@ const bar=`<div class="audit-navigation" style="margin-bottom:10px"><div class="
 const list=auditCat==="all"?rows:rows.filter(r=>auditCatOf(r.action)===auditCat);
 return `<div class="order-navigation"><a class="text-btn" data-settings-return href="?page=settings&amp;section=飞书同步">${icon("arrow-left",true)}返回系统管理</a></div>${bar}<section class="panel"><div class="panel-head"><div><h2>操作记录</h2><p>仅管理员可见，最近 500 条</p></div></div><div class="table-scroll audit-list${auditRows&&list.length>50?" large-list":""}">${auditRows?list.map(item=>`<div class="audit-row"><time>${esc(item.ts.slice(5,16))}</time><span>${esc(item.name)}</span><strong>${esc(item.action)}</strong><span class="muted">${esc(item.detail)}</span></div>`).join("")||empty("history","该分类暂无记录"):empty("loader-circle","正在加载")}</div></section>`}
 
-async function loadStats(){
-  if(statsLoading||statsError)return;
-  statsLoading=true;
+const statsRequests={summary:null,detail:null};
+function statsQuery(person=""){
+  return JSON.stringify([me?.open_id,me?.role,me?.grp,me?.lead,me?.team_id,todayStr(),statsRange,statsGroup,person])
+}
+function invalidateStats(){
+  statsRequests.summary=statsRequests.detail=null;
+  statsData=statsPersonData=null;
+  statsError=statsPersonError="";
+}
+async function loadStats(person=""){
+  const detail=Boolean(person),slot=detail?"detail":"summary",key=statsQuery(person);
+  if(detail&&person!==statsPerson)return;
+  const prior=statsRequests[slot];
+  if((detail?statsPersonError:statsError)&&(!prior||prior.key===key))return;
+  if(prior?.key===key&&prior.pending)return;
+  const request={key,pending:true};
+  statsRequests[slot]=request;
+  if(detail)statsPersonError="";else statsError="";
+  const params=new URLSearchParams({range:statsRange,group:statsGroup});
+  if(detail)params.set("person",person);
+  const current=()=>statsRequests[slot]===request&&statsQuery(person)===key&&(!detail||person===statsPerson);
   try{
-    const response=await fetchWithTimeout(`/api/stats?range=${statsRange}&group=${encodeURIComponent(statsGroup)}`);
-    const result=await response.json().catch(()=>{throw new Error("服务响应异常")});
+    const response=await fetchWithTimeout("/api/stats?"+params);
+    const result=await response.json();
     if(!response.ok||!result.ok)throw new Error(result.msg||"统计载入失败");
+    if(!current())return;
     setConnectionState(true);
-    statsData=result.data
+    result.data.queryKey=key;
+    if(detail){
+      const row=statsData?.byPerson.find(p=>p.open_id===person);
+      const counts=result.data.summary;
+      if(row&&(row.orders!==counts.orders||row.completed!==counts.completed||row.minutes!==counts.usedSum)){
+        invalidateStats();
+        if(page==="stats")renderApp();
+        return
+      }
+      statsPersonData=result.data
+    }else statsData=result.data;
   }catch(error){
-    statsError=requestFailureMessage(error);
+    if(!current())return;
+    if(detail)statsPersonError=requestFailureMessage(error);else statsError=requestFailureMessage(error);
     if(isConnectionFailure(error))setConnectionState(false,false)
   }finally{
-    statsLoading=false;
-    if(page==="stats")renderApp()
+    request.pending=false;
+    if(current()&&page==="stats")renderApp()
   }
 }
-async function loadStatsPerson(oid){
-  if(statsPersonLoading||statsPersonError)return;
-  statsPersonLoading=true;
-  try{
-    const response=await fetchWithTimeout(`/api/stats?range=${statsRange}&group=${encodeURIComponent(statsGroup)}&person=${encodeURIComponent(oid)}`);
-    const result=await response.json().catch(()=>{throw new Error("服务响应异常")});
-    if(!response.ok||!result.ok)throw new Error(result.msg||"人员统计载入失败");
-    setConnectionState(true);
-    if(statsPerson===oid)statsPersonData=result.data
-  }catch(error){
-    if(statsPerson===oid)statsPersonError=requestFailureMessage(error);
-    if(isConnectionFailure(error))setConnectionState(false,false)
-  }finally{
-    statsPersonLoading=false;
-    if(page==="stats")renderApp()
-  }
+function loadStatsPerson(person){if(person)return loadStats(person)}
+function statMetrics(s){
+  return [["下单量",s.orders],["已接单量",s.accepted],["已完成量",s.completed],["预计工时（分钟）",s.minutes],
+    ["实际工时（分钟）",s.usedSum],["完成单平均用时（分钟）",s.avgUsed??"—"],["有单天数",s.days],["参与人数",s.people]]
 }
-function hrs(m){return (m/60).toFixed(1)}
-function personDetail(){if(!statsPersonData||statsPersonData.person!==statsPerson)return `<div class="stat-detail">${empty("loader-circle","加载中…")}</div>`;const orders=statsPersonData.orders;if(!orders.length)return `<div class="stat-detail">${empty("clipboard","该范围内无接单")}</div>`;const byDay={};orders.forEach(o=>{(byDay[o.date]=byDay[o.date]||[]).push(o)});const days=Object.keys(byDay).sort().reverse();return `<div class="stat-detail">${days.map(day=>`<div class="detail-day"><div class="detail-date">${esc(day)} · ${byDay[day].length} 单</div>${byDay[day].map(o=>`<div class="detail-order"><span class="mono">${esc(o.arrive)||"--:--"}</span><span>${esc(o.team)} · ${esc(o.task_type)}</span><span class="dim">预计${o.minutes}分</span>${orderTag(o)}${usedMin(o)!=null?`<span class="prog fin">${icon("timer",true)}用时 ${usedText(o)}</span>`:""}${o.note?`<span class="note-snip" title="${esc(o.note)}">${icon("message-square-text",true)}${esc(o.note.slice(0,16))}${o.note.length>16?"…":""}</span>`:""}${(o.note||o.media)?`<button class="media-chip" data-detail="1" data-oid="${o.id}" data-media="${esc(o.media||"")}" data-kind="${esc(o.media_kind||"audio")}" data-note="${esc(o.note||"")}" data-team="${esc(o.team)}">${icon(o.media?(o.media_kind==="video"?"video":"volume-2"):"message-square-text",true)}${o.media?(o.media_kind==="video"?"视频":"语音"):"备注"}</button>`:""}</div>`).join("")}</div>`).join("")}</div>`}
-function adminStats(){if(!statsData||statsData.range!==statsRange)loadStats();const d=(statsData&&statsData.range===statsRange)?statsData:null;const ranges=[["7d","近7天"],["30d","近30天"],["month","本月"],["all","全部"]];const rangeBar=`<div class="filters">${ranges.map(([id,label])=>`<button class="filter ${statsRange===id?"active":""}" data-range="${id}">${label}</button>`).join("")}</div>`;const groups=curGroups();const grpBar=((me.role==="admin"||me.role==="team")&&groups.length>1)?`<div class="pgtabs stats-group-navigation" style="margin-bottom:10px"><div class="adaptive-filter-tabs">${statsGrpTabs()}</div>${mobileChoiceHtml("statsGroupSelect","分组",[["","全部组"],...groups.map(group=>[group.name,group.name])],statsGroup)}</div>`:(me.role==="staff"?`<div style="margin-bottom:10px">${groupChip(me.grp)} <span class="dim">本组统计</span></div>`:"");const bar=`${grpBar}<div class="toolbar" style="margin-bottom:14px">${rangeBar}<button class="text-btn" id="statsCsv" ${d?"":"disabled"}>${icon("download",true)}导出 CSV</button></div>`;if(!d)return bar+empty("loader-circle","正在统计…");const s=d.summary;const kpis=`<div class="metric-row"><div class="metric"><span>总接单</span><strong>${s.orders}</strong></div><div class="metric green"><span>已完成</span><strong>${s.completed}</strong></div><div class="metric amber"><span>预计工时</span><strong>${hrs(s.minutes)}<em> 小时</em></strong></div><div class="metric green"><span>平均用时</span><strong>${s.avgUsed!=null?`${s.avgUsed}<em> 分钟</em>`:"—"}</strong></div><div class="metric"><span>有单天数</span><strong>${s.days}</strong></div><div class="metric cyan"><span>参与人数</span><strong>${s.people}</strong></div></div>`;const maxDay=Math.max(1,...d.byDay.map(x=>x.orders));const trend=`<section class="panel"><div class="panel-head"><div><h2>每日接单趋势</h2><p>${esc(d.from)} 至 ${esc(d.to)}</p></div></div><div class="panel-body"><div class="trend">${d.byDay.length?d.byDay.map(x=>`<div class="trend-col" title="${esc(x.date)}：${x.orders} 单，完成 ${x.completed}"><div class="trend-bar" style="height:${Math.round(x.orders/maxDay*100)}%"><span class="trend-done" style="height:${x.orders?Math.round(x.completed/x.orders*100):0}%"></span></div><span class="trend-x">${esc(x.date.slice(5))}</span></div>`).join(""):empty("calendar","该范围暂无数据")}</div></div></section>`;
-const prow=p=>{const open=statsPerson===p.open_id;return `<button type="button" class="stat-prow ${open?"open":""}" data-person="${esc(p.open_id)}" aria-expanded="${open?"true":"false"}"><span class="nm">${esc(p.name)}</span><span data-label="接单">${p.orders}</span><span data-label="完成">${p.completed}</span><span data-label="工时">${hrs(p.minutes)}h</span><span class="dim" data-label="主要">${esc(p.topType||"—")}</span><span class="dim mono" data-label="最近">${esc(p.lastDate||"—")}</span></button>${open?personDetail():""}`;};
-const byPerson=`<section class="panel"><div class="panel-head"><div><h2>按人员统计</h2><p>点姓名查看明细</p></div></div><div class="stat-ptable"><div class="stat-prow head"><span>工作人员</span><span>接单</span><span>完成</span><span>工时</span><span>主要类型</span><span>最近</span></div>${d.byPerson.length?d.byPerson.map(prow).join(""):empty("users","该范围暂无接单")}</div></section>`;const maxType=Math.max(1,...d.byType.map(x=>x.orders));const byType=`<section class="panel"><div class="panel-head"><div><h2>按类型统计</h2><p>接单量与平均用时</p></div></div><div class="panel-body">${d.byType.length?d.byType.map(x=>`<div class="type-row"><span class="type-name">${esc(x.task_type)}</span><div class="type-bar"><span style="width:${Math.round(x.orders/maxType*100)}%"></span></div><span class="type-num">${x.orders} 单 · <b>均 ${x.avgUsed!=null?x.avgUsed+" 分":"—"}</b>${x.plannedAvg!=null?` <span class="dim">预计 ${x.plannedAvg} 分</span>`:""}</span></div>`).join(""):empty("list","暂无")}</div></section>`;return `${bar}${kpis}${trend}<div style="height:14px"></div>${me.role==="team"?"":byPerson+`<div style="height:14px"><\/div>`}${byType}`;}
-function exportStatsCsv(){if(!statsData)return;const rows=[["工作人员","接单数","完成数","工时(小时)","主要类型","最近接单"]];statsData.byPerson.forEach(p=>rows.push([p.name,p.orders,p.completed,hrs(p.minutes),p.topType||"",p.lastDate||""]));rows.push([]);rows.push(["任务类型","次数","平均实际用时(分)","预计单均(分)","累计工时(小时)"]);statsData.byType.forEach(t=>rows.push([t.task_type,t.orders,t.avgUsed==null?"":t.avgUsed,t.plannedAvg==null?"":t.plannedAvg,hrs(t.minutes)]));rows.push([]);rows.push(["日期","接单","完成"]);statsData.byDay.forEach(x=>rows.push([x.date,x.orders,x.completed]));const cell=value=>{let text=String(value??"");if(/^[=+\-@]/.test(text))text="'"+text;return `"${text.replace(/"/g,'""')}"`};const csv="﻿"+rows.map(r=>r.map(cell).join(",")).join("\r\n");const blob=new Blob([csv],{type:"text/csv;charset=utf-8"});const url=URL.createObjectURL(blob);const a=document.createElement("a");a.href=url;a.download=`团播派工统计_${statsRange}_${statsData.to}.csv`;a.click();URL.revokeObjectURL(url)}
+function personDetail(){
+  if(!statsPersonData||statsPersonData.queryKey!==statsQuery(statsPerson)){
+    loadStatsPerson(statsPerson);
+    return `<div class="stat-detail">${empty("loader-circle","加载中…")}</div>`
+  }
+  const byDay={};
+  for(const o of statsPersonData.orders)(byDay[o.date]??=[]).push(o);
+  return `<div class="stat-detail">${Object.entries(byDay).map(([date,orders])=>`<div class="detail-day"><div class="detail-date">${esc(date)} · ${orders.length} 单 · ${orders.reduce((n,o)=>n+o.segments.length,0)} 段</div>${orders.map(o=>`<div class="detail-order"><b>#${o.id}</b><span>${esc(o.team)} · ${esc(o.task_type)}</span>${o.status==="completed"&&!o.completedCredit?'<span class="tag">转出 · 他人完工</span>':orderTag(o)}<span>本人 ${o.used??0} 分钟</span>${o.segments.map(s=>`<span class="dim">${esc(s.started_at.slice(5,16))}–${s.ended_at?esc(s.ended_at.slice(5,16)):"进行中"}</span>`).join("")}${o.note?`<span class="note-snip">${esc(o.note)}</span>`:""}${(o.media||o.note)&&(me.role==="admin"||me.lead||o.assignee_id===me.open_id)?`<button class="media-chip" ${scheduleDetailAttrs(o)}>详情</button>`:""}</div>`).join("")}</div>`).join("")||empty("clipboard","暂无工作明细")}</div>`
+}
+function adminStats(){
+  const d=statsData?.queryKey===statsQuery()?statsData:null;
+  if(!d)loadStats();
+  const ranges=[["7d","近7天"],["30d","近30天"],["month","本月"],["all","全部"]];
+  const rangeBar=`<div class="filters">${ranges.map(([id,label])=>`<button class="filter ${statsRange===id?"active":""}" data-range="${id}">${label}</button>`).join("")}</div>`;
+  const groups=curGroups();
+  const grpBar=((me.role==="admin"||me.role==="team")&&groups.length>1)?`<div class="pgtabs stats-group-navigation" style="margin-bottom:10px"><div class="adaptive-filter-tabs">${statsGrpTabs()}</div>${mobileChoiceHtml("statsGroupSelect","分组",[["","全部组"],...groups.map(group=>[group.name,group.name])],statsGroup)}</div>`:(me.role==="staff"?`<div style="margin-bottom:10px">${groupChip(me.grp)} <span class="dim">${me.lead?"本组统计":"本人经手工单 · 含历史分组"}</span></div>`:"");
+  const bar=`${grpBar}<div class="toolbar" style="margin-bottom:14px">${rangeBar}<button class="text-btn" id="statsCsv" ${d&&(!statsPerson||!d.byPerson.some(p=>p.open_id===statsPerson)||statsPersonData?.queryKey===statsQuery(statsPerson))?"":"disabled"}>${icon("download",true)}导出 CSV</button></div>`;
+  if(!d)return bar+empty("loader-circle","正在统计…");
+  const s=d.summary;
+  const kpis=`<div class="metric-row">${statMetrics(s).map(([label,value])=>`<div class="metric"><span>${label}</span><strong>${value}</strong></div>`).join("")}</div>`;
+  const maxDay=Math.max(1,...d.byDay.map(x=>x.orders));
+  const trend=`<section class="panel"><div class="panel-head"><div><h2>每日下单趋势</h2><p>${d.range==="all"?"全部排班日":esc(d.from)+" 至 "+esc(d.to)} · 下单含取消，已接按曾获指派计。</p></div></div><div class="panel-body"><div class="trend">${d.byDay.length?d.byDay.map(x=>`<div class="trend-col" title="${esc(x.date)}：下单 ${x.orders}，已接 ${x.accepted}，完成 ${x.completed}"><div class="trend-bar" style="height:${Math.round(x.orders/maxDay*100)}%"><span class="trend-done" style="height:${x.orders?Math.round(x.completed/x.orders*100):0}%"></span></div><span class="trend-x">${esc(x.date.slice(5))}</span></div>`).join(""):empty("calendar","该范围暂无数据")}</div>${d.byDay.length?`<details class="daily-counts"><summary>每日明细</summary><table><thead><tr><th>排班日</th><th>下单</th><th>已接</th><th>完成</th></tr></thead><tbody>${d.byDay.map(x=>`<tr><td>${esc(x.date)}</td><td>${x.orders}</td><td>${x.accepted}</td><td>${x.completed}</td></tr>`).join("")}</tbody></table></details>`:""}</div></section>`;
+
+  const prow=p=>{const open=statsPerson===p.open_id;return `<button type="button" class="stat-prow ${open?"open":""}" data-person="${esc(p.open_id)}" aria-expanded="${open?"true":"false"}"><span class="nm">${esc(p.name)}</span><span data-label="经手">${p.orders}</span><span data-label="完成">${p.completed}</span><span data-label="工时">${p.minutes} 分</span><span class="dim" data-label="主要">${esc(p.topType||"—")}</span><span class="dim mono" data-label="最近">${esc(p.lastDate||"—")}</span></button>${open?personDetail():""}`;};
+
+  const byPerson=`<section class="panel"><div class="panel-head"><div><h2>按人员统计</h2><p>转包单按人各计一次经手，完成量归最终完工人。点姓名看明细。</p></div></div><div class="stat-ptable"><div class="stat-prow head"><span>工作人员</span><span>经手</span><span>完成</span><span>工时</span><span>主要类型</span><span>最近</span></div>${d.byPerson.length?d.byPerson.map(prow).join(""):empty("users","该范围暂无接单")}</div></section>`;
+  const maxType=Math.max(1,...d.byType.map(x=>x.orders));
+  const byType=`<section class="panel"><div class="panel-head"><div><h2>按类型统计</h2><p>下单量、已接单量、已完成量与完成单均时</p></div></div><div class="panel-body">${d.byType.length?d.byType.map(x=>`<div class="type-row"><span class="type-name">${esc(x.task_type)}</span><div class="type-bar"><span style="width:${Math.round(x.orders/maxType*100)}%"></span></div><span class="type-num">下单 ${x.orders} · 已接 ${x.accepted} · 完成 ${x.completed} · <b>均 ${x.avgUsed!=null?x.avgUsed+" 分":"—"}</b>${x.plannedAvg!=null?` <span class="dim">预计 ${x.plannedAvg} 分</span>`:""}</span></div>`).join(""):empty("list","暂无")}</div></section>`;
+  return `${bar}${kpis}${trend}<div style="height:14px"></div>${me.role==="team"?"":byPerson+`<div style="height:14px"><\/div>`}${byType}`;}
+function exportStatsCsv(){
+  const data=statsData;
+  if(!data||data.queryKey!==statsQuery())return;
+  const openDetail=statsPerson&&data.byPerson.some(p=>p.open_id===statsPerson);
+  if(openDetail&&statsPersonData?.queryKey!==statsQuery(statsPerson))return;
+  const rows=[["区间",data.range==="all"?"全部":data.from,data.to,"分组",data.group||"全部适用分组"],
+    ["指标","数值"],...statMetrics(data.summary)];
+  if(me.role!=="team"){
+    rows.push([],["工作人员","经手单数","完成数","工时(分钟)","主要类型","最近接单"]);
+    for(const p of data.byPerson)rows.push([p.name,p.orders,p.completed,p.minutes,p.topType,p.lastDate])
+  }
+  rows.push([],["任务类型","下单量","已接单量","已完成量","完成单平均用时(分)","预计单均(分)","累计实际工时(分钟)"]);
+  for(const t of data.byType)rows.push([t.task_type,t.orders,t.accepted,t.completed,t.avgUsed,t.plannedAvg,t.minutes]);
+  rows.push([],["日期","下单量","已接单量","已完成量"]);
+  for(const day of data.byDay)rows.push([day.date,day.orders,day.accepted,day.completed]);
+  if(openDetail){
+    rows.push([],["个人明细","工单","日期","工作段","开始","结束","实际分钟","本人完工（每单一次）"]);
+    for(const order of statsPersonData.orders){
+      const segments=order.segments.length?order.segments:[{}];
+      segments.forEach((part,i)=>rows.push([statsPersonData.name,order.id,order.date,
+        order.segments.length?i+1:0,part.started_at,part.ended_at,part.used,Number(i===0&&order.completedCredit)]))
+    }
+  }
+  const cell=value=>{
+    let text=String(value??"");
+    if(/^[=+\-@]/.test(text))text="'"+text;
+    return `"${text.replace(/"/g,'""')}"`
+  };
+  const csv="\uFEFF"+rows.map(r=>r.map(cell).join(",")).join("\r\n");
+  const url=URL.createObjectURL(new Blob([csv],{type:"text/csv;charset=utf-8"}));
+  const link=document.createElement("a");
+  link.href=url;
+  link.download=`团播派工统计_${statsRange}_${data.to}.csv`;
+  link.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000)
+}
 function requestSetupPanel(iconName,title,description,section){const action=me.role==="admin"&&!Number(me.read_only)?`<button class="text-btn amber" data-request-config="${esc(section)}">${icon("settings-2",true)}前往配置</button>`:"";return `<section class="panel request-setup"><div class="panel-body"><div class="request-setup-empty">${icon(iconName)}<strong>${esc(title)}</strong><p>${esc(description)}</p>${action}</div></div></section>`}
 function orderNavigationLink(target,label,glyph){
   return `<div class="order-navigation"><a class="text-btn" href="${esc(pageHref(target))}" data-page="${target}">${icon(glyph,true)}${label}</a></div>`
 }
-function teamRequest(){const teams=state.teams||[],groups=requestGroups(),canConfigure=me.role==="admin"&&!Number(me.read_only);if(!teams.length)return requestSetupPanel("building-2",canConfigure?"还没有直播团队":"当前没有可用的直播团队",canConfigure?"先添加团队名称和直播间，完成后才能下单。":"请联系管理员添加团队和直播间后再下单。","直播团队");if(!groups.length)return requestSetupPanel("list-plus",canConfigure?"还没有可下单的分组":"当前没有可下单的分组",canConfigure?"先创建处理分组，完成后即可使用预设任务或自定义任务下单。":"请联系管理员创建处理分组后再下单。","分组管理");if(reqGroup===null||!groups.includes(reqGroup))reqGroup=defaultGroup();if(!reqTeam||!teams.some(t=>t.name===reqTeam))reqTeam=teams[0].name;const selfOrder=me.role==="staff"&&!me.lead;const canAssign=me.role==="admin"||me.lead;const gsla=slaForGroup(reqGroup);if(!gsla.some(item=>item.task_type===reqTask))reqTask=(gsla[0]||{}).task_type||"";const team=teams.find(t=>t.name===reqTeam)||teams[0];const sla=gsla.find(s=>s.task_type===reqTask)||{task_type:reqTask||"请填写自定义任务",minutes:Number(reqMinutes)||30,buffer:0,custom:true};const gseg=reqGroupTabs();const taskCustomSel=!gsla.some(item=>item.task_type===reqTask);const taskOpts=gsla.map(item=>`<option value="${esc(item.task_type)}"${item.task_type===reqTask?" selected":""}>${esc(item.task_type)}</option>`).join("")+`<option value="__custom__"${taskCustomSel?" selected":""}>自定义任务…</option>`;const asgOpts=reqAssigneeOptions();return `<div class="request-layout"><section class="panel req-form"><div class="panel-body"><div id="reqGroupSeg">${gseg}</div><div class="req-grp"><div class="fr"><label for="requestTeam">直播间</label><select id="requestTeam" name="team">${teams.map(item=>`<option value="${esc(item.name)}" ${item.name===reqTeam?"selected":""}>${esc(item.name)} · ${esc(item.room)}</option>`).join("")}</select></div><div class="fr"><label for="requestTask">任务</label><select id="requestTask" name="task">${taskOpts}</select></div>${canAssign?`<div class="fr"><label for="requestAssignee">指派给</label><select id="requestAssignee" name="assignee">${asgOpts}</select><span class="req-assignee-hint" id="requestAssigneeHint"></span></div>`:selfOrder?`<div class="fr"><label>指派给</label><span class="self-assignee">${avatar(me)}<b>${esc(me.name)}</b><i>固定本人</i></span><input type="hidden" id="requestAssignee" name="assignee" value="${esc(me.open_id)}"></div>`:""}</div><input id="requestTaskCustom" name="custom_task" autocomplete="off" aria-label="自定义任务名" placeholder="例如：新直播间整场灯光重做…" value="${taskCustomSel?esc(reqTask):''}" style="display:${taskCustomSel?'block':'none'};margin-top:8px;width:100%"><div class="req-sec" id="whenBlock">${whenBlockHtml()}</div><div class="req-sec"><label class="blk" id="requestNoteLabel" for="requestNote">${reqGroup==="设备组"?"问题描述（必填）":"备注（选填）"}</label><textarea id="requestNote" name="note" autocomplete="off" rows="3" placeholder="${reqGroup==="设备组"?"例如：声卡无声、推流掉线":"填写需求或原因"}"></textarea><div class="media-pick" style="margin-top:10px"><label class="text-btn media-btn">${icon("volume-2",true)}<span id="audName">传音频</span><input id="requestAudio" type="file" accept="audio/*" class="file-over"></label><label class="text-btn media-btn">${icon("video",true)}<span id="vidName">传视频</span><input id="requestVideo" type="file" accept="video/*" class="file-over"></label><span id="mediaName" class="dim">附件选填</span></div></div><div class="req-sum" id="reqSummary"></div><button class="primary req-go" id="placeOrder">${icon("send")}下单 · ${esc(reqGroup)}</button></div></section><aside class="panel preview" id="requestPreview">${requestPreview(team,sla)}</aside></div>${me.role==="admin"?"":`<div style="height:14px"></div>${ordersPanel(sortedOrders(selfOrder?state.orders.filter(o=>o.creator_id===me.open_id):state.orders),canAssign?"dispatch":"view",canAssign?"工单队列":selfOrder?"我的自助单":"团队工单")}`}`}
+function teamRequest(){if(navKey()==="staff"&&Number(me.intern))return empty("users","学徒的工作由组长安排");const teams=state.teams||[],groups=requestGroups(),canConfigure=me.role==="admin"&&!Number(me.read_only);if(!teams.length)return requestSetupPanel("building-2",canConfigure?"还没有直播团队":"当前没有可用的直播团队",canConfigure?"先添加团队名称和直播间，完成后才能下单。":"请联系管理员添加团队和直播间后再下单。","直播团队");if(!groups.length)return requestSetupPanel("list-plus",canConfigure?"还没有可下单的分组":"当前没有可下单的分组",canConfigure?"先创建处理分组，完成后即可使用预设任务或自定义任务下单。":"请联系管理员创建处理分组后再下单。","分组管理");if(reqGroup===null||!groups.includes(reqGroup))reqGroup=defaultGroup();if(!reqTeam||!teams.some(t=>t.name===reqTeam))reqTeam=teams[0].name;const selfOrder=me.role==="staff"&&!me.lead;const canAssign=me.role==="admin"||me.lead;const gsla=slaForGroup(reqGroup);if(!gsla.some(item=>item.task_type===reqTask))reqTask=(gsla[0]||{}).task_type||"";const team=teams.find(t=>t.name===reqTeam)||teams[0];const sla=gsla.find(s=>s.task_type===reqTask)||{task_type:reqTask||"请填写自定义任务",minutes:Number(reqMinutes)||30,buffer:0,custom:true};const gseg=reqGroupTabs();const taskCustomSel=!gsla.some(item=>item.task_type===reqTask);const taskOpts=gsla.map(item=>`<option value="${esc(item.task_type)}"${item.task_type===reqTask?" selected":""}>${esc(item.task_type)}</option>`).join("")+`<option value="__custom__"${taskCustomSel?" selected":""}>自定义任务…</option>`;const asgOpts=reqAssigneeOptions();return `<div class="request-layout"><section class="panel req-form"><div class="panel-body"><div id="reqGroupSeg">${gseg}</div><div class="req-grp"><div class="fr"><label for="requestTeam">直播间</label><select id="requestTeam" name="team">${teams.map(item=>`<option value="${esc(item.name)}" ${item.name===reqTeam?"selected":""}>${esc(item.name)} · ${esc(item.room)}</option>`).join("")}</select></div><div class="fr"><label for="requestTask">任务</label><select id="requestTask" name="task">${taskOpts}</select></div>${canAssign?`<div class="fr"><label for="requestAssignee">指派给</label><select id="requestAssignee" name="assignee">${asgOpts}</select><span class="req-assignee-hint" id="requestAssigneeHint"></span></div>`:selfOrder?`<div class="fr"><label>指派给</label><span class="self-assignee">${avatar(me)}<b>${esc(me.name)}</b><i>固定本人</i></span><input type="hidden" id="requestAssignee" name="assignee" value="${esc(me.open_id)}"></div>`:""}</div><input id="requestTaskCustom" name="custom_task" autocomplete="off" aria-label="自定义任务名" placeholder="例如：新直播间整场灯光重做…" value="${taskCustomSel?esc(reqTask):''}" style="display:${taskCustomSel?'block':'none'};margin-top:8px;width:100%"><div class="req-sec" id="whenBlock">${whenBlockHtml()}</div><div class="req-sec"><label class="blk" id="requestNoteLabel" for="requestNote">${reqGroup==="设备组"?"问题描述（必填）":"备注（选填）"}</label><textarea id="requestNote" name="note" autocomplete="off" rows="3" placeholder="${reqGroup==="设备组"?"例如：声卡无声、推流掉线":"填写需求或原因"}"></textarea><div class="media-pick" style="margin-top:10px"><label class="text-btn media-btn">${icon("volume-2",true)}<span id="audName">传音频</span><input id="requestAudio" type="file" accept="audio/*" class="file-over"></label><label class="text-btn media-btn">${icon("video",true)}<span id="vidName">传视频</span><input id="requestVideo" type="file" accept="video/*" class="file-over"></label><span id="mediaName" class="dim">附件选填</span></div></div><div class="req-sum" id="reqSummary"></div><button class="primary req-go" id="placeOrder">${icon("send")}下单 · ${esc(reqGroup)}</button></div></section><aside class="panel preview" id="requestPreview">${requestPreview(team,sla)}</aside></div>${me.role==="admin"?"":`<div style="height:14px"></div>${ordersPanel(sortedOrders(selfOrder?state.orders.filter(o=>o.creator_id===me.open_id):state.orders),canAssign?"dispatch":"view",canAssign?"工单队列":selfOrder?"我的自助单":"团队工单")}`}`}
 async function loadBookingWorkers(){
   const select=document.getElementById("bookingWorker");
   if(!select)return;
@@ -3623,13 +3718,14 @@ function staffWork(){
     ${carry.length?`<h3 class="work-subhead">跨日工单</h3><ol class="work-events">${carry.map(order=>workTimelineEntry(order,false,true)).join("")}</ol>`:""}
     ${history}${entries.length?`<ol class="work-events" aria-label="今日任务">${entries.join("")}</ol>`:today.length?"":'<p class="work-no-orders">今天暂无已排工单</p>'}
     <footer class="work-agenda-foot">${availTag(self)}<span>今日 ${today.length} 单 · 已完成 ${completed} 单</span></footer><details class="work-status-help"><summary>状态由组长或管理员维护</summary><p>开工和完工自动更新状态。请假或小休请联系组长。</p></details></section>`;
-  return `<div class="personal-work">${timeline}${incomingTransfers()}${other.length?ordersPanel(other,"mine","其他日期待开工"):""}</div>`
+  return `<div class="personal-work">${timeline}${Number(me.intern)?'<p class="dim">学徒的工作由组长安排。</p>':""}${incomingTransfers()}${other.length?ordersPanel(other,"mine","其他日期待开工"):""}</div>`
 }
 function incomingTransfers(){
+  if(Number(me.intern))return "";
   const orders=state.orders.filter(o=>o.grp===me.grp&&o.transfer?.status==="open"&&o.transfer.requester_id!==me.open_id&&(!o.transfer.target_id||o.transfer.target_id===me.open_id));
   return orders.length?ordersPanel(orders,"view","待我接手的转包","打开详情可接受交接"):""
 }
-function openOrders(withTransfers=true){const open=sortedOrders(state.orders.filter(item=>item.grp===me.grp&&item.status==="pending"&&item.duration_review!=="pending"));return `${withTransfers?incomingTransfers():""}${ordersPanel(open,"staff","可接工单","按班次和空闲时段接单","暂无可接工单")}`}
+function openOrders(withTransfers=true){if(Number(me.intern))return empty("users","学徒的工作由组长安排");const open=sortedOrders(state.orders.filter(item=>item.grp===me.grp&&item.status==="pending"&&item.duration_review!=="pending"));return `${withTransfers?incomingTransfers():""}${ordersPanel(open,"staff","可接工单","按班次和空闲时段接单","暂无可接工单")}`}
 function crewBoard(){return `<div class="grid grid-2">${crewPanel("同事当前状态")}${shiftOverviewPanel(me.grp)}</div>`}
 
 function bindNavigationActions(){document.querySelectorAll("[data-goto]").forEach(button=>button.onclick=()=>navigatePage(button.dataset.goto))}
@@ -3693,7 +3789,7 @@ function bindShell(){
     event.preventDefault();
     navigatePage(link.dataset.page)
   });
-  document.getElementById("refresh").onclick=()=>load();
+  document.getElementById("refresh").onclick=()=>{if(page==="stats")invalidateStats();load()};
   const alertBtn=document.getElementById("alertBtn");
   if(alertBtn)alertBtn.onclick=()=>openAlertSettings();
   const themeBtn=document.getElementById("themeToggle");

@@ -706,7 +706,7 @@ async function auditMobileAccount(page, profile) {
   if (!await admin.locator('.side [data-page="stats"]').evaluate(button => document.activeElement === button)) throw new Error("关闭确认弹窗后焦点未恢复");
   await admin.locator('.side [data-page="stats"]').click();
   await admin.locator(".cfm-ok").click();
-  await admin.getByText("每日接单趋势", { exact: true }).waitFor();
+  await admin.getByText("每日下单趋势", { exact: true }).waitFor();
   if (new URL(admin.url()).searchParams.get("page") !== "stats") throw new Error("确认离开后 URL 未更新");
   await admin.locator("#alertBtn").click();
   const alertDialog = admin.locator('[role="dialog"]');
@@ -745,9 +745,9 @@ async function auditMobileAccount(page, profile) {
   await alertDialog.waitFor({ state: "detached" });
   if (!await admin.locator("#alertBtn").evaluate(button => document.activeElement === button)) throw new Error("提醒设置关闭后焦点未恢复");
   await admin.locator('[data-page="stats"]').first().click();
-  await admin.getByText("每日接单趋势", { exact: true }).waitFor();
+  await admin.getByText("每日下单趋势", { exact: true }).waitFor();
   await admin.reload({ waitUntil: "networkidle" });
-  await admin.getByText("每日接单趋势", { exact: true }).waitFor();
+  await admin.getByText("每日下单趋势", { exact: true }).waitFor();
   if (!await admin.locator('.side [data-page="stats"]').evaluate(button => button.classList.contains("active"))) throw new Error("刷新后未恢复 URL 对应页面");
   await admin.locator('[data-range="7d"]').click();
   await admin.waitForFunction(() => new URL(location.href).searchParams.get("range") === "7d");
@@ -764,14 +764,14 @@ async function auditMobileAccount(page, profile) {
   await admin.locator('.side [data-page="crew"]').click();
   await admin.getByText("成员排班", { exact: true }).waitFor();
   await admin.locator('.side [data-page="stats"]').click();
-  await admin.getByText("每日接单趋势", { exact: true }).waitFor();
+  await admin.getByText("每日下单趋势", { exact: true }).waitFor();
   await admin.evaluate(() => history.back());
   await admin.waitForFunction(() => new URL(location.href).searchParams.get("page") === "crew");
   await admin.getByText("成员排班", { exact: true }).waitFor();
   await admin.waitForFunction(() => document.activeElement === document.getElementById("mainContent"));
   await admin.evaluate(() => history.forward());
   await admin.waitForFunction(() => new URL(location.href).searchParams.get("page") === "stats");
-  await admin.getByText("每日接单趋势", { exact: true }).waitFor();
+  await admin.getByText("每日下单趋势", { exact: true }).waitFor();
   await openAdminRequest(admin);
   await admin.locator("#requestNote").fill("浏览器后退保护测试");
   let historyDialogDismissed = false;

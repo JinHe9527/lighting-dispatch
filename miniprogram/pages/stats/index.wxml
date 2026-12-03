@@ -10,7 +10,7 @@
   <scroll-view scroll-x class="range-scroll" show-scrollbar="false">
     <button wx:for="{{ranges}}" wx:key="key" class="range-button {{range === item.key ? 'active' : ''}}" data-range="{{item.key}}" bindtap="selectRange">{{item.label}}</button>
   </scroll-view>
-  <scroll-view wx:if="{{me.role === 'admin' && groups.length > 1}}" scroll-x class="group-scroll" show-scrollbar="false">
+  <scroll-view wx:if="{{(me.role === 'admin' || me.role === 'team') && groups.length > 1}}" scroll-x class="group-scroll" show-scrollbar="false">
     <button class="group-button {{!group ? 'active' : ''}}" data-group="" bindtap="selectGroup">全部组</button>
     <button wx:for="{{groups}}" wx:key="id" class="group-button {{group === item.name ? 'active' : ''}}" data-group="{{item.name}}" bindtap="selectGroup">{{item.name}}</button>
   </scroll-view>
@@ -27,7 +27,7 @@
       <view class="section-head"><view class="section-title">任务构成</view></view>
       <view class="card type-list">
         <view wx:for="{{byType}}" wx:key="task_type" class="type-row">
-          <view class="type-head"><strong>{{item.task_type}}</strong><text>{{item.orders}} 单 · {{item.timeText}}</text></view>
+          <view class="type-head"><strong>{{item.task_type}}</strong><text>下单 {{item.orders}} · 已接 {{item.accepted}} · 完成 {{item.completed}} · {{item.timeText}}</text></view>
           <view class="type-track"><view class="type-fill" style="width: {{item.width}}"></view></view>
           <view class="type-foot">{{item.averageText}}</view>
         </view>
